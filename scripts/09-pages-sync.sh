@@ -69,26 +69,44 @@ DESIRED_SRC=""
 # 只在「本次没有构建产物」时才会被调用；且归档里的版本必须等于最新 Release，
 # 避免构建失败时把旧版本的 JSON 覆盖到线上。
 fetch_updates_from_artifacts() {
-  local rid src ver
+  local rid src ver runs errf first_err
   [[ -n "$LATEST_TAG" ]] || return 1
+  errf="$TMP_DIR/gh-run.err"
+
+  runs="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow build-release.yml \
+            --limit 10 --json databaseId --jq '.[].databaseId' \
+            2>"$errf" || true)"
+  if [[ -z "$runs" ]]; then
+    warn "无法列出历史运行（复用归档失败）：$(head -n1 "$errf" 2>/dev/null || echo '未知原因')"
+    return 1
+  fi
+
+  first_err=""
   while read -r rid; do
     [[ -z "$rid" || "$rid" == "${GITHUB_RUN_ID:-}" ]] && continue
     src="$TMP_DIR/pages-artifact-$rid"
     rm -rf "$src"
-    if gh run download "$rid" --repo "$GITHUB_REPOSITORY" \
-         --name "$PAGES_CONTENT_ARTIFACT" --dir "$src" >/dev/null 2>&1 \
-       && [[ -f "$src/updates.json" ]]; then
-      ver="$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print((d[0] or {}).get("version","") if isinstance(d,list) and d else "")' "$src/updates.json" 2>/dev/null || true)"
-      if [[ "$ver" != "$LATEST_TAG" ]]; then
-        info "跳过运行 $rid 的归档（版本 ${ver:-未知} ≠ 最新 Release ${LATEST_TAG}）"
-        continue
-      fi
-      mkdir -p "$PAGES_DIR"
-      cp "$src/updates.json" "$DESIRED_JSON"
-      return 0
+    if ! gh run download "$rid" --repo "$GITHUB_REPOSITORY" \
+           --name "$PAGES_CONTENT_ARTIFACT" --dir "$src" 2>"$errf"; then
+      [[ -z "$first_err" ]] && first_err="$(head -n1 "$errf" 2>/dev/null || true)"
+      continue
     fi
-  done < <(gh run list --repo "$GITHUB_REPOSITORY" --workflow build-release.yml \
-             --limit 10 --json databaseId --jq '.[].databaseId' 2>/dev/null || true)
+    [[ -f "$src/updates.json" ]] || continue
+    ver="$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print((d[0] or {}).get("version","") if isinstance(d,list) and d else "")' "$src/updates.json" 2>/dev/null || true)"
+    if [[ "$ver" != "$LATEST_TAG" ]]; then
+      info "跳过运行 $rid 的归档（版本 ${ver:-未知} ≠ 最新 Release ${LATEST_TAG}）"
+      continue
+    fi
+    mkdir -p "$PAGES_DIR"
+    cp "$src/updates.json" "$DESIRED_JSON"
+    return 0
+  done <<<"$runs"
+
+  if [[ -n "$first_err" ]]; then
+    warn "未能取回归档的 updates.json：${first_err}"
+  else
+    warn "最近 10 次运行都没有 pages-content 归档（该功能上线前完成的构建不会留下归档）"
+  fi
   return 1
 }
 
@@ -152,6 +170,30 @@ if curl -fsSL --retry 3 --retry-delay 2 --max-time 30 \
      -H 'Cache-Control: no-cache' \
      "${PAGES_JSON_URL}?v=$(date +%s)" -o "$REMOTE_JSON" 2>/dev/null; then
   REMOTE_OK=1
+fi
+
+# ---- 4.5 最后兜底：没有内容且线上确实落后/缺失时，从 Release 的 OTA 重建 ----
+# 默认关闭（要下载约 1.5GB）；CI 由 workflow 显式开启。
+REMOTE_VERSION_HINT=""
+if [[ "$REMOTE_OK" -eq 1 ]]; then
+  REMOTE_VERSION_HINT="$(python3 -c 'import json,sys
+try:
+    d = json.load(open(sys.argv[1]))
+    print((d[0] or {}).get("version", "") if isinstance(d, list) and d else "")
+except Exception:
+    print("")' "$REMOTE_JSON" 2>/dev/null || true)"
+fi
+
+if [[ -z "$DESIRED_SRC" && -n "$LATEST_TAG" && "${RECONSTRUCT_FROM_RELEASE:-false}" == "true" ]] \
+   && { [[ "$REMOTE_OK" -eq 0 ]] || [[ "$REMOTE_VERSION_HINT" != "$LATEST_TAG" ]]; }; then
+  warn "未取到 updates.json 且线上为 ${REMOTE_VERSION_HINT:-（缺失）}，改用 Release ${LATEST_TAG} 的 OTA 现场重建（需下载约 1.5GB）"
+  if TARGET_VERSION="$LATEST_TAG" bash "$TOOLKIT_ROOT/scripts/10-bootstrap-pages.sh"; then
+    # 已经落到 $DESIRED_JSON；顺手让本次运行把它归档，下次就不用再下载
+    DESIRED_LOCAL="true"
+    DESIRED_SRC="从 Release ${LATEST_TAG} 的 OTA 重建"
+  else
+    warn "从 Release 重建 updates.json 失败"
+  fi
 fi
 
 # ---- 5. 比较 ----------------------------------------------------------------
@@ -247,6 +289,11 @@ else
 fi
 
 ok "Pages 判定：needs_deploy=${NEEDS_DEPLOY}（${REASON}）"
+
+# 线上落后但本次没有可用内容 —— 在运行页面上给一条显眼的 warning 注解
+if [[ "$NEEDS_DEPLOY" != "true" && "$REMOTE_BEHIND_LATEST" == "true" ]]; then
+  echo "::warning::线上版本 ${REMOTE_VERSION:-（缺失）} 落后于最新 Release ${LATEST_TAG}，但本次没有可用的 updates.json；可运行 Bootstrap Pages 工作流，或用 force 重新构建一次"
+fi
 
 # ---- 7. 供 upload-pages-artifact 使用的最小站点首页 -------------------------
 if [[ "$NEEDS_DEPLOY" == "true" && ! -f "$PAGES_DIR/index.html" ]]; then

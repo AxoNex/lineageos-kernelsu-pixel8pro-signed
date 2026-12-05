@@ -31,6 +31,7 @@ on:
 
 permissions:
   contents: write      # 创建/上传 Release
+  actions: read        # 读取历史运行与 pages-content 归档（复用 updates.json 必需）
   pages: write         # 部署 GitHub Pages（updates.json）
   id-token: write      # Pages 需要 OIDC 认证
 
@@ -97,6 +98,8 @@ jobs:
         run: bash scripts/09-pages-sync.sh
         env:
           GH_TOKEN: ${{ github.token }}
+          # 归档缺失时允许下载 Release 里的 OTA 现场重建 updates.json
+          RECONSTRUCT_FROM_RELEASE: 'true'
 
       # 归档 updates.json（几 KB），供下次「无需构建」的运行复用去比对/重发 Pages
       - name: 归档 updates.json 为工作流产物
