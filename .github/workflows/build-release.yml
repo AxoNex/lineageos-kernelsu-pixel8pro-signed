@@ -176,12 +176,7 @@ jobs:
           REMOTE="（读取失败）"
           for _ in 1 2 3 4 5; do
             if curl -fsSL --max-time 20 "${PAGES_JSON_URL}?v=$(date +%s-%N)" -o /tmp/u.json 2>/dev/null; then
-              REMOTE="$(python3 -c 'import json,sys
-try:
-    d=json.load(open("/tmp/u.json"))
-    print(d[0].get("version","") if isinstance(d,list) and d else "")
-except Exception:
-    print("（解析失败）")' 2>/dev/null || echo '（解析失败）')"
+              REMOTE="$(python3 -c 'import json;d=json.load(open("/tmp/u.json"));print((d[0] or {}).get("version","") if isinstance(d,list) and d else "")' 2>/dev/null || echo '（解析失败）')"
               [ "$REMOTE" = "${TARGET_VERSION}" ] && break
             fi
             sleep 20
