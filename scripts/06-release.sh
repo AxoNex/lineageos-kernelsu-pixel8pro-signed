@@ -20,6 +20,9 @@ GH_REPO_ARG=()
 # 证书指纹清单（由 04 生成）：方便随时比对设备上实际信任的 otacerts
 EXTRA_ASSETS=()
 [[ -f "$OUT_DIR/otacert-fingerprints.txt" ]] && EXTRA_ASSETS+=("$OUT_DIR/otacert-fingerprints.txt")
+# updates.json 也随 Release 一起保存：这样「本次不构建」的运行也能拿回
+# 权威内容去比对/重发 GitHub Pages（见 09-pages-sync.sh）
+[[ -f "$PAGES_DIR/updates.json" ]] && EXTRA_ASSETS+=("$PAGES_DIR/updates.json")
 
 if gh release view "$UPSTREAM_VERSION" "${GH_REPO_ARG[@]}" >/dev/null 2>&1; then
   info "Release ${UPSTREAM_VERSION} 已存在，追加/覆盖资产"

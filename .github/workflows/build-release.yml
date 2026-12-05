@@ -5,7 +5,13 @@ name: Build & Release
 #  → 替换 blu_spark 内核 → avbroot 重打包签名 → 发布 Releases + GitHub Pages
 #
 #  全程运行在【免费版 ubuntu-latest runner】上（只解包/改 build.prop/重打包，
-#  不做完整 AOSP 源码构建，磁盘/内存需求远低于源码路线）。
+#  不做完整 AOSP 源码构建）。
+#
+#  两个 job 是刻意的：
+#    build  —— 构建 + 准备 Pages 产物（并且**无论是否构建都**检查 Pages 状态）
+#    deploy —— 独立 job + github-pages environment，这是 Pages 部署的推荐做法；
+#              缺少 environment 时 deploy-pages 容易报
+#              "Error: Deployment failed, try again later."
 # ============================================================================
 
 on:
@@ -41,6 +47,9 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       should_build: ${{ steps.check.outputs.should_build }}
+      needs_deploy: ${{ steps.pages.outputs.needs_deploy }}
+      target_version: ${{ steps.pages.outputs.target_version }}
+      pages_json_url: ${{ steps.pages.outputs.pages_json_url }}
     steps:
       - name: 检出代码
         uses: actions/checkout@v7
@@ -60,9 +69,14 @@ jobs:
           {
             echo "### 上游检测结果"
             echo ""
-            echo "- SHOULD_BUILD: \`$SHOULD\`"
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| SHOULD_BUILD | \`$SHOULD\` |"
             if [ -f .work/upstream.env ]; then
-              grep -E '^(UPSTREAM_VERSION|OTA_FILENAME)=' .work/upstream.env || true
+              grep -E '^(UPSTREAM_VERSION|OTA_FILENAME)=' .work/upstream.env 2>/dev/null \
+                | while IFS='=' read -r k v; do
+                    echo "| $k | \`${v//\'/}\` |"
+                  done || true
             fi
           } >> "$GITHUB_STEP_SUMMARY"
         env:
@@ -76,17 +90,115 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+      # ★ 关键：即使本次不构建，也要检查 Pages 是否落后于最新 Release
+      - name: 检查 GitHub Pages 状态（无论是否构建）
+        id: pages
+        if: always()
+        run: bash scripts/09-pages-sync.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+
       - name: 配置 Pages
-        if: steps.check.outputs.should_build == 'true'
+        if: steps.pages.outputs.needs_deploy == 'true'
         uses: actions/configure-pages@v6
 
-      - name: 上传 updates.json 到 Pages
-        if: steps.check.outputs.should_build == 'true'
+      - name: 上传 updates.json 为 Pages 产物
+        if: steps.pages.outputs.needs_deploy == 'true'
         uses: actions/upload-pages-artifact@v5
         with:
           path: .work/pages
 
-      - name: 部署 Pages
-        if: steps.check.outputs.should_build == 'true'
+  deploy:
+    needs: build
+    if: needs.build.outputs.needs_deploy == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment_retry.outputs.page_url }}
+    steps:
+      - name: Pages 预检（配置 / 最近一次构建状态）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          {
+            echo ""
+            echo "### Pages 预检"
+            echo ""
+            echo "**配置**"
+            echo '```json'
+            gh api "repos/${GITHUB_REPOSITORY}/pages" \
+              | jq '{status, build_type, html_url, cname, source}' 2>/dev/null \
+              || echo '（读取失败：Pages 可能未启用）'
+            echo '```'
+            echo ""
+            echo "**最近一次 Pages 构建**"
+            echo '```json'
+            gh api "repos/${GITHUB_REPOSITORY}/pages/builds/latest" \
+              | jq '{status, error: .error.message, created_at, updated_at}' 2>/dev/null \
+              || echo '（读取失败）'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 部署到 GitHub Pages
         id: deployment
+        continue-on-error: true
         uses: actions/deploy-pages@v5
+        with:
+          timeout: 600000
+          error_count: 30
+
+      - name: 部署重试（首次失败时）
+        id: deployment_retry
+        if: steps.deployment.outcome == 'failure'
+        uses: actions/deploy-pages@v5
+        with:
+          timeout: 900000
+          error_count: 60
+
+      - name: 回读线上版本并写入部署报告
+        if: always()
+        env:
+          DEPLOY_MAIN: ${{ steps.deployment.outcome }}
+          DEPLOY_RETRY: ${{ steps.deployment_retry.outcome }}
+          PAGE_URL: ${{ steps.deployment.outputs.page_url || steps.deployment_retry.outputs.page_url }}
+          PAGES_JSON_URL: ${{ needs.build.outputs.pages_json_url }}
+          TARGET_VERSION: ${{ needs.build.outputs.target_version }}
+        run: |
+          set -uo pipefail
+          RESULT="失败"
+          if [ "${DEPLOY_MAIN}" = "success" ] || [ "${DEPLOY_RETRY}" = "success" ]; then
+            RESULT="成功"
+          fi
+          REMOTE="（读取失败）"
+          for _ in 1 2 3 4 5; do
+            if curl -fsSL --max-time 20 "${PAGES_JSON_URL}?v=$(date +%s-%N)" -o /tmp/u.json 2>/dev/null; then
+              REMOTE="$(python3 -c 'import json,sys
+try:
+    d=json.load(open("/tmp/u.json"))
+    print(d[0].get("version","") if isinstance(d,list) and d else "")
+except Exception:
+    print("（解析失败）")' 2>/dev/null || echo '（解析失败）')"
+              [ "$REMOTE" = "${TARGET_VERSION}" ] && break
+            fi
+            sleep 20
+          done
+          {
+            echo ""
+            echo "### GitHub Pages 部署结果"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| 目标版本 | \`${TARGET_VERSION}\` |"
+            echo "| 部署结果 | ${RESULT} |"
+            echo "| 步骤结果 | main=${DEPLOY_MAIN:-skipped} / retry=${DEPLOY_RETRY:-skipped} |"
+            echo "| 站点地址 | ${PAGE_URL} |"
+            echo "| updates.json | ${PAGES_JSON_URL} |"
+            echo "| 回读线上版本 | \`${REMOTE}\` |"
+            echo ""
+            echo "> 若持续失败，请确认 Settings → Pages → Source = **GitHub Actions**，"
+            echo "> 且仓库为 public（免费账户不支持私有仓库的 Pages）。"
+          } >> "$GITHUB_STEP_SUMMARY"
