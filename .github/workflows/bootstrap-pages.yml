@@ -1,0 +1,83 @@
+name: Bootstrap Pages
+
+# 应急/一次性：用已有 Release 里的 OTA 重新生成 updates.json 并部署到 Pages。
+# 不写 Release，因此不受 immutable release 限制；用于旧版本没有 pages-content
+# 归档、而线上 updates.json 又缺失或落后的情况。
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '要重建的 Release tag（留空 = 最新 Release）'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  bootstrap:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: 检出
+        uses: actions/checkout@v7
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            curl unzip jq zip python3 e2fsprogs
+
+      - name: 下载 OTA 并生成 updates.json
+        run: bash scripts/10-bootstrap-pages.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_VERSION: ${{ github.event.inputs.version }}
+
+      # 与 build-release.yml 同名，方便后续「无需构建」的运行复用
+      - name: 归档 updates.json 为工作流产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: pages-content
+          path: .work/pages/updates.json
+          retention-days: 90
+
+      - name: 配置 Pages
+        uses: actions/configure-pages@v6
+
+      - name: 上传 Pages 产物
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: .work/pages
+
+      - name: 部署到 Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
+        with:
+          timeout: 600000
+          error_count: 30
+
+      - name: 汇总
+        if: always()
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          {
+            echo "### Bootstrap Pages 结果"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| Release tag | \`${{ github.event.inputs.version || '(最新)' }}\` |"
+            echo "| 部署结果 | ${{ steps.deployment.outcome }} |"
+            echo "| 站点地址 | ${PAGE_URL} |"
+          } >> "$GITHUB_STEP_SUMMARY"
