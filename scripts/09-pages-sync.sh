@@ -12,8 +12,9 @@
 #
 #  目标 updates.json 的来源（按优先级）：
 #    a) 本次构建产物      $PAGES_DIR/updates.json
-#    b) Release 资产      <tag>/updates.json（由 06-release.sh 一并上传）
-#    两者都没有 → 跳过部署（不拿残缺内容覆盖线上，避免破坏流式更新）
+#    b) 最近一次运行归档   工作流产物 pages-content（只存 CI，不进 Release）
+#    两者都没有 → 只按最新 Release 的 tag 判断线上是否落后，不部署
+#    （绝不拿残缺内容覆盖线上，否则会破坏流式更新）
 #
 #  输出（$GITHUB_OUTPUT）：needs_deploy / target_version / remote_version /
 #                          pages_json_url / pages_base_url / reason
@@ -24,6 +25,9 @@ source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 step "09: 检查 GitHub Pages 状态"
 resolve_paths
 require_cmds curl python3
+
+# 与 build-release.yml 里归档 updates.json 的 artifact 名称保持一致
+PAGES_CONTENT_ARTIFACT="pages-content"
 
 if [[ -z "${GITHUB_REPOSITORY:-}" ]]; then
   warn "非 CI 环境（无 GITHUB_REPOSITORY），跳过 Pages 检查"
@@ -50,28 +54,50 @@ if [[ -z "$UPSTREAM_VERSION" && -f "$WORK_DIR/upstream.env" ]]; then
   UPSTREAM_VERSION="${UPSTREAM_VERSION:-}"
 fi
 
+# 最新 Release 的 tag；本项目的 tag 就等于版本号
+LATEST_TAG="${UPSTREAM_VERSION:-}"
+if [[ -z "$LATEST_TAG" ]]; then
+  LATEST_TAG="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 \
+                 --json tagName --jq '.[0].tagName // empty' 2>/dev/null || true)"
+fi
+info "最新 Release tag：${LATEST_TAG:-（无）}"
+
 DESIRED_JSON="$PAGES_DIR/updates.json"
 DESIRED_SRC=""
-if [[ -f "$DESIRED_JSON" ]]; then
-  DESIRED_SRC="本次构建产物"
-else
-  TAG="${UPSTREAM_VERSION:-}"
-  if [[ -z "$TAG" ]]; then
-    TAG="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 \
-             --json tagName --jq '.[0].tagName // empty' 2>/dev/null || true)"
-  fi
-  if [[ -n "$TAG" ]]; then
-    if gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
-         --pattern updates.json --dir "$PAGES_DIR" --clobber >/dev/null 2>&1; then
-      UPSTREAM_VERSION="$TAG"
-      DESIRED_SRC="Release ${TAG} 的 updates.json 资产"
+
+# 从最近几次运行里取回被归档的 updates.json（工作流产物，不进 Release）
+fetch_updates_from_artifacts() {
+  local rid src
+  while read -r rid; do
+    [[ -z "$rid" || "$rid" == "${GITHUB_RUN_ID:-}" ]] && continue
+    src="$TMP_DIR/pages-artifact-$rid"
+    rm -rf "$src"
+    if gh run download "$rid" --repo "$GITHUB_REPOSITORY" \
+         --name "$PAGES_CONTENT_ARTIFACT" --dir "$src" >/dev/null 2>&1 \
+       && [[ -f "$src/updates.json" ]]; then
+      mkdir -p "$PAGES_DIR"
+      cp "$src/updates.json" "$DESIRED_JSON"
+      return 0
     fi
-  fi
+  done < <(gh run list --repo "$GITHUB_REPOSITORY" --workflow build-release.yml \
+             --limit 10 --json databaseId --jq '.[].databaseId' 2>/dev/null || true)
+  return 1
+}
+
+DESIRED_LOCAL="false"
+if [[ -f "$DESIRED_JSON" ]]; then
+  DESIRED_LOCAL="true"
+  DESIRED_SRC="本次构建产物"
+elif fetch_updates_from_artifacts; then
+  DESIRED_SRC="最近一次运行归档的 updates.json"
 fi
+
 if [[ -n "$DESIRED_SRC" ]]; then
   info "目标 updates.json 来源：${DESIRED_SRC}"
+elif [[ -n "$LATEST_TAG" ]]; then
+  warn "未取得 updates.json 内容（本次未构建，也没有可复用的归档）；本次只按 tag 判断线上是否落后"
 else
-  warn "未能取得目标 updates.json（无本次产物，也没有 Release 资产 updates.json）"
+  warn "仓库尚无任何 Release，无法确定目标版本"
 fi
 
 # ---- 3. Pages 站点配置 ------------------------------------------------------
@@ -123,12 +149,14 @@ fi
 # ---- 5. 比较 ----------------------------------------------------------------
 python3 - \
   "$([[ -f "$DESIRED_JSON" ]] && echo "$DESIRED_JSON" || echo '-')" \
-  "$REMOTE_JSON" "$REMOTE_OK" > "$TMP_DIR/compare.env" <<'PY'
+  "$REMOTE_JSON" "$REMOTE_OK" "$LATEST_TAG" > "$TMP_DIR/compare.env" <<'PY'
 import json
 import os
 import sys
 
-desired_path, remote_path, remote_ok = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+desired_path, remote_path = sys.argv[1], sys.argv[2]
+remote_ok = sys.argv[3] == "1"
+latest_tag = sys.argv[4] if len(sys.argv) > 4 else ""
 
 
 def load(p):
@@ -162,12 +190,17 @@ def q(v):
 desired = ident(load(desired_path))
 remote = ident(load(remote_path)) if remote_ok else None
 needs = "true" if (desired is not None and desired != remote) else "false"
+# 目标版本：有内容用内容里的 version，否则退回最新 Release 的 tag
+target = (desired["version"] if desired else latest_tag) or ""
+behind = "true" if (latest_tag and (remote is None or remote["version"] != latest_tag)) else "false"
 
 print("DESIRED_FOUND=" + q("true" if desired else "false"))
 print("DESIRED_VERSION=" + q(desired["version"] if desired else ""))
 print("DESIRED_SHA=" + q(desired["sha256"] if desired else ""))
+print("TARGET_VERSION=" + q(target))
 print("REMOTE_VERSION=" + q(remote["version"] if remote else ""))
 print("REMOTE_SHA=" + q(remote["sha256"] if remote else ""))
+print("REMOTE_BEHIND_LATEST=" + q(behind))
 print("COMPUTED_NEEDS_DEPLOY=" + q(needs))
 PY
 # shellcheck disable=SC1090
@@ -175,8 +208,10 @@ source "$TMP_DIR/compare.env" || true
 DESIRED_FOUND="${DESIRED_FOUND:-false}"
 DESIRED_VERSION="${DESIRED_VERSION:-}"
 DESIRED_SHA="${DESIRED_SHA:-}"
+TARGET_VERSION="${TARGET_VERSION:-${LATEST_TAG:-}}"
 REMOTE_VERSION="${REMOTE_VERSION:-}"
 REMOTE_SHA="${REMOTE_SHA:-}"
+REMOTE_BEHIND_LATEST="${REMOTE_BEHIND_LATEST:-false}"
 COMPUTED_NEEDS_DEPLOY="${COMPUTED_NEEDS_DEPLOY:-false}"
 
 # ---- 6. 结论 ----------------------------------------------------------------
@@ -185,16 +220,22 @@ REASON=""
 if [[ "$PAGES_STATE" != "enabled" ]]; then
   REASON="Pages 未启用：请在 Settings → Pages 把 Source 设为 GitHub Actions"
 elif [[ "$DESIRED_FOUND" != "true" ]]; then
-  REASON="无法确定目标 updates.json，跳过部署（不影响 Release 发布）"
+  if [[ "$REMOTE_BEHIND_LATEST" == "true" ]]; then
+    REASON="线上版本 ${REMOTE_VERSION:-（缺失）} 落后于最新 Release ${LATEST_TAG}，但本次没有可复用的 updates.json，无法自动重部署（重新构建一次即可修复）"
+  elif [[ -n "$LATEST_TAG" ]]; then
+    REASON="线上已与最新 Release ${LATEST_TAG} 一致，无需重新部署"
+  else
+    REASON="仓库尚无 Release，跳过部署"
+  fi
 elif [[ "$COMPUTED_NEEDS_DEPLOY" == "true" ]]; then
   NEEDS_DEPLOY="true"
   if [[ -z "$REMOTE_SHA" ]]; then
     REASON="线上 updates.json 缺失或无法解析，需要部署"
   else
-    REASON="线上版本 ${REMOTE_VERSION} 与目标版本 ${DESIRED_VERSION} 不一致，需要重新部署"
+    REASON="线上版本 ${REMOTE_VERSION} 与目标版本 ${TARGET_VERSION} 不一致，需要重新部署"
   fi
 else
-  REASON="线上已是最新（${DESIRED_VERSION}），无需重新部署"
+  REASON="线上已是最新（${TARGET_VERSION}），无需重新部署"
 fi
 
 ok "Pages 判定：needs_deploy=${NEEDS_DEPLOY}（${REASON}）"
@@ -215,7 +256,10 @@ fi
 if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
   {
     echo "needs_deploy=${NEEDS_DEPLOY}"
-    echo "target_version=${DESIRED_VERSION}"
+    echo "target_version=${TARGET_VERSION}"
+    echo "latest_tag=${LATEST_TAG:-}"
+    echo "desired_local=${DESIRED_LOCAL}"
+    echo "desired_src=${DESIRED_SRC:-}"
     echo "remote_version=${REMOTE_VERSION}"
     echo "pages_json_url=${PAGES_JSON_URL}"
     echo "pages_base_url=${PAGES_BASE}"
@@ -235,7 +279,9 @@ fi
   echo "| Source 类型 | ${PAGES_BUILD_TYPE:-（未知）} |"
   echo "| 站点地址 | ${PAGES_HTML_URL:-$PAGES_BASE} |"
   echo "| updates.json | ${PAGES_JSON_URL} |"
-  echo "| 目标版本 | ${DESIRED_VERSION:-（未知）} |"
+  echo "| 目标版本 | ${TARGET_VERSION:-（无已发布版本）} |"
+  echo "| 目标内容来源 | ${DESIRED_SRC:-（未取得 updates.json，仅按 Release tag 判断）} |"
+  echo "| 最新 Release | ${LATEST_TAG:-（无）} |"
   echo "| 线上版本 | ${REMOTE_VERSION:-（缺失/无法解析）} |"
   echo "| 是否需要部署 | ${NEEDS_DEPLOY} |"
   echo "| 判定 | ${REASON} |"

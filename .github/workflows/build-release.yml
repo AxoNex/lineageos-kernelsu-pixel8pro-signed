@@ -98,6 +98,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+      # 归档 updates.json（几 KB），供下次「无需构建」的运行复用去比对/重发 Pages
+      - name: 归档 updates.json 为工作流产物
+        if: steps.pages.outputs.desired_local == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: pages-content
+          path: .work/pages/updates.json
+          retention-days: 90
+
       - name: 配置 Pages
         if: steps.pages.outputs.needs_deploy == 'true'
         uses: actions/configure-pages@v6
