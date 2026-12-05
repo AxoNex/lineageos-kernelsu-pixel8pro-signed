@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: 检出代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: 安装依赖
         run: |
@@ -40,7 +40,7 @@ jobs:
           KEY_PASSPHRASE: ${{ github.event.inputs.passphrase }}
 
       - name: 上传信任根公钥 avb_pkmd.bin
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: avb_pkmd
           path: .work/keys/avb_pkmd.bin
