@@ -85,6 +85,12 @@ if [[ "${FORCE_BUILD:-false}" != "true" ]] && command -v gh >/dev/null 2>&1; the
     echo "false" > "$WORK_DIR/SHOULD_BUILD"
     exit 0
   fi
+  # gh release view 按 tag 查询看不到草稿（会 404），单独查一次，
+  # 免得让人困惑「明明构建过为什么又构建一遍」。
+  if gh release list "${GH_REPO_ARG[@]}" --limit 100 --json tagName,isDraft 2>/dev/null \
+       | jq -e --arg t "$UPSTREAM_VERSION" 'any(.[]; .tagName == $t and .isDraft)' >/dev/null 2>&1; then
+    warn "检测到未发布的草稿 Release ${UPSTREAM_VERSION}（上次发布中断）；本次将重新构建并续传/发布"
+  fi
 fi
 
 info "目标版本: ${UPSTREAM_VERSION} (unix=${UPSTREAM_DATETIME})${TARGET_VERSION:+, 由输入指定}"
