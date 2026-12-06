@@ -56,6 +56,13 @@ BS_URL="$(echo "$BS_JSON" | jq -r '.assets[].browser_download_url' \
   | grep -v -- '-next' | head -1)"
 [[ -n "$BS_URL" && "$BS_URL" != "null" ]] || { err "未在 blu_spark release 中找到 gs-los boot 镜像"; exit 1; }
 BS_FILENAME="$(basename "$BS_URL")"
+
+# 与 00 检测到的内核版本做一致性校验：防止「检测」与「下载」之间上游恰好发新版，
+# 导致镜像与 Release 标签里的内核版本对不上。
+if [[ -n "${KERNEL_VERSION:-}" && "$BS_FILENAME" != *"v${KERNEL_VERSION}-"* ]]; then
+  warn "blu_spark 资产 ${BS_FILENAME} 与检测到的内核版本 ${KERNEL_VERSION} 不一致（上游可能刚发布），建议重跑一次"
+fi
+
 BOOT_IMG="$DOWNLOAD_DIR/$BS_FILENAME"
 if [[ ! -f "$BOOT_IMG" ]]; then
   info "下载 blu_spark boot: $BS_FILENAME"

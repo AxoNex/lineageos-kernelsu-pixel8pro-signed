@@ -66,19 +66,20 @@ jobs:
         run: |
           bash scripts/00-check-upstream.sh
           SHOULD="$(cat .work/SHOULD_BUILD)"
+          val() { grep -m1 "^$1=" .work/upstream.env 2>/dev/null | cut -d= -f2- | tr -d "'"; }
           echo "should_build=$SHOULD" >> "$GITHUB_OUTPUT"
+          echo "kernel_version=$(val KERNEL_VERSION)" >> "$GITHUB_OUTPUT"
+          echo "upstream_version=$(val UPSTREAM_VERSION)" >> "$GITHUB_OUTPUT"
           {
-            echo "### 上游检测结果"
+            echo "### 版本检测结果"
             echo ""
             echo "| 项 | 值 |"
             echo "| --- | --- |"
-            echo "| SHOULD_BUILD | \`$SHOULD\` |"
-            if [ -f .work/upstream.env ]; then
-              grep -E '^(UPSTREAM_VERSION|OTA_FILENAME)=' .work/upstream.env 2>/dev/null \
-                | while IFS='=' read -r k v; do
-                    echo "| $k | \`${v//\'/}\` |"
-                  done || true
-            fi
+            echo "| 需要构建 | \`$SHOULD\` |"
+            echo "| 构建原因 | $(val BUILD_REASON) |"
+            echo "| 目标版本 | \`$(val UPSTREAM_VERSION)\` |"
+            echo "| 内核版本 | \`$(val KERNEL_VERSION)\` |"
+            echo "| 上游 OTA | \`$(val OTA_FILENAME)\` |"
           } >> "$GITHUB_STEP_SUMMARY"
         env:
           FORCE_BUILD: ${{ github.event.inputs.force || 'false' }}
@@ -90,6 +91,45 @@ jobs:
         run: bash scripts/make_all.sh --skip-check
         env:
           GH_TOKEN: ${{ github.token }}
+
+      # 构建成功后才写：构建时间戳是「设备端更新器判断新旧」的唯一依据，
+      # 放在 summary 里方便与设备 getprop 对照核查。
+      # 时间戳文件由 04-patch-ota.sh 在产物级校验通过后写出；缺失说明校验没跑完，
+      # 这里直接失败（此时 release 已经创建，但会以 job 失败的形式暴露出来）。
+      - name: 记录构建时间戳到 build summary
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          f=".work/out/build-timestamp.txt"
+          if [ ! -f "$f" ]; then
+            echo "::error::缺少 $f —— 说明 03/04 的产物级校验没有完成，构建结果不可信"
+            exit 1
+          fi
+          # shellcheck disable=SC1090
+          . "$f"
+          if [ -z "${BUILD_TIMESTAMP:-}" ]; then
+            echo "::error::$f 里没有 BUILD_TIMESTAMP"
+            exit 1
+          fi
+          iso="$(date -u -d "@${BUILD_TIMESTAMP}" '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || echo '?')"
+          {
+            echo ""
+            echo "### 构建时间戳"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| Unix 秒 | \`${BUILD_TIMESTAMP}\` |"
+            echo "| UTC | ${BUILD_DATE_HUMAN:-$iso} |"
+            echo "| 内核版本 | ${KERNEL_VERSION:-unknown} |"
+            echo "| 版本标签 | \`${UPSTREAM_VERSION:-?}\` |"
+            echo ""
+            echo "设备端核对：\`adb shell getprop ro.build.date.utc\` 应等于 \`${BUILD_TIMESTAMP}\`，"
+            echo "且与 Pages 上 updates.json 的 \`datetime\` 相同。"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "已写入构建时间戳：${BUILD_TIMESTAMP}（${BUILD_DATE_HUMAN:-$iso}）"
+        env:
+          KERNEL_VERSION: ${{ steps.check.outputs.kernel_version }}
+          UPSTREAM_VERSION: ${{ steps.check.outputs.upstream_version }}
 
       # ★ 关键：即使本次不构建，也要检查 Pages 是否落后于最新 Release
       - name: 检查 GitHub Pages 状态（无论是否构建）

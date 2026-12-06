@@ -38,6 +38,9 @@ info "打包线刷包: $(basename "$FASTBOOT_ZIP")"
 rm -f "$FASTBOOT_ZIP"
 (cd "$FASTBOOT_DIR" && zip -q -r "$FASTBOOT_ZIP" .)
 
+# 线刷目录解压后有 4GB 级镜像，打包完就没用了；及时删掉，避免发布阶段磁盘告急
+rm -rf "$FASTBOOT_DIR"
+
 # ---- 3. 生成 updates.json ---------------------------------------------------
 info "生成 updates.json"
 mkdir -p "$PAGES_DIR"
@@ -49,6 +52,15 @@ else
   OTA_DOWNLOAD_URL="${UPDATER_BASE_URL%/updates.json}/${UPSTREAM_VERSION}-ota.zip"
 fi
 
+# datetime 用「本次构建时间」而非上游 post-timestamp：更新器是按时间戳判断新旧的，
+# 只有它严格大于设备当前 ro.build.date.utc 才会被当成可用更新（内核单独更新的包也依赖这点）。
+# 注意：这里**不允许回退**到上游时间，否则方案 B 会静默失效（设备永远看不到纯内核更新）。
+if [[ -z "${BUILD_TIMESTAMP:-}" || ! "$BUILD_TIMESTAMP" =~ ^[0-9]+$ ]]; then
+  err "BUILD_TIMESTAMP 缺失或不是整数（当前值：${BUILD_TIMESTAMP:-<空>}），拒绝生成 updates.json"
+  exit 1
+fi
+BUILD_DATETIME="$BUILD_TIMESTAMP"
+
 python3 "$TOOLKIT_ROOT/scripts/gen-updates-json.py" \
   --ota "$PATCHED_OTA" \
   --url "$OTA_DOWNLOAD_URL" \
@@ -56,8 +68,28 @@ python3 "$TOOLKIT_ROOT/scripts/gen-updates-json.py" \
   --type "${UPSTREAM_TYPE,,}" \
   --os-patch-level "${OS_PATCH_LEVEL:-}" \
   --os-sdk-level "${OS_SDK_LEVEL:-}" \
-  --datetime "$UPSTREAM_DATETIME" \
+  --datetime "$BUILD_DATETIME" \
   --out "$PAGES_DIR/updates.json"
+
+# ---- 交叉校验：updates.json 的 datetime 必须与本构建时间戳一致 ----------------
+# 这是方案 B 的关键不变量（服务器说的时间 == 设备自报的 ro.build.date.utc）。
+# 不一致就意味着设备端会判错新旧，直接失败，不发布。
+info "校验 updates.json 的 datetime 与构建时间戳一致"
+python3 - "$PAGES_DIR/updates.json" "$BUILD_TIMESTAMP" <<'PYCHECK'
+import json, sys
+
+path, expect = sys.argv[1], int(sys.argv[2])
+with open(path, encoding="utf-8") as fh:
+    data = json.load(fh)
+if not isinstance(data, list) or not data:
+    print("[ERROR] updates.json 不是非空数组", file=sys.stderr)
+    sys.exit(1)
+got = int(data[0].get("datetime") or 0)
+if got != expect:
+    print(f"[ERROR] updates.json datetime={got} 与构建时间戳={expect} 不一致", file=sys.stderr)
+    sys.exit(1)
+print(f"[ OK ] updates.json datetime={got} 与构建时间戳一致")
+PYCHECK
 
 cat >> "$WORK_DIR/upstream.env" <<EOF
 FASTBOOT_ZIP='$FASTBOOT_ZIP'

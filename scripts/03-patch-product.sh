@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # ============================================================================
-#  03-patch-product.sh —— 修改 product 分区：追加 lineage.updater.uri
+#  03-patch-product.sh —— 修改 product 分区：更新源地址 + 构建时间
 #
 #  流程: ota extract -p product → avb unpack(→raw.img) → debugfs 改 /etc/build.prop
 #        → avb pack(重签+重建 hashtree) → product.new.img
+#  写入属性: lineage.updater.uri / ro.build.date.utc / ro.build.date
 #  追加 upstream.env: PRODUCT_NEW_IMG
 #
 #  ⚠️ 路径要点（android init property_service.cpp 源码确认）：
@@ -16,11 +17,20 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
-step "03: 修改 product 分区（向 /etc/build.prop 追加 lineage.updater.uri）"
+step "03: 修改 product 分区（更新源地址 + 构建时间）"
 resolve_paths
 require_cmds debugfs e2fsck
 
 source "$WORK_DIR/upstream.env"
+
+# 构建时间戳是本步骤的核心产物之一（写进 ro.build.date.utc），同时必须与
+# updates.json 的 datetime 一致。缺失或格式不对就立刻失败——绝不允许悄悄跳过，
+# 否则会发布一个「设备永远看不到更新」的包。
+if [[ -z "${BUILD_TIMESTAMP:-}" || ! "$BUILD_TIMESTAMP" =~ ^[0-9]+$ ]]; then
+  err "BUILD_TIMESTAMP 缺失或不是整数（当前值：${BUILD_TIMESTAMP:-<空>}）"
+  err "它必须由 00-check-upstream.sh 写入 upstream.env；请检查该步骤是否成功。"
+  exit 1
+fi
 
 AVB_KEY="$KEYS_DIR/avb.key"
 OTA_ZIP="$DOWNLOAD_DIR/$OTA_FILENAME"
@@ -45,8 +55,8 @@ mkdir -p "$UNPACK_DIR"
 RAW_IMG="$UNPACK_DIR/raw.img"
 [[ -f "$RAW_IMG" ]] || { err "未生成 raw.img"; exit 1; }
 
-# ---- 3. debugfs 追加 lineage.updater.uri ------------------------------------
-info "追加 lineage.updater.uri=${UPDATER_BASE_URL}"
+# ---- 3. debugfs 写入属性（更新源 + 构建时间）--------------------------------
+info "写入属性：lineage.updater.uri=${UPDATER_BASE_URL}"
 e2fsck -f -y "$RAW_IMG" >/dev/null 2>&1 || true   # 清理脏标志，避免 debugfs -w 拒绝
 
 BP_TMP="$TMP_DIR/build.prop"
@@ -68,16 +78,47 @@ grep -q '^ro\.' "$BP_TMP" || {
 }
 info "已提取 $PROP_IN_IMG（$(wc -l < "$BP_TMP") 行）"
 
-if grep -q '^lineage\.updater\.uri=' "$BP_TMP"; then
-  warn "$PROP_IN_IMG 已含 lineage.updater.uri，跳过追加"
-else
-  echo "lineage.updater.uri=${UPDATER_BASE_URL}" >> "$BP_TMP"
+# 要写入/覆盖的属性 -----------------------------------------------------------
+PROPS_TO_SET=("lineage.updater.uri=${UPDATER_BASE_URL}")
+
+# 方案 B：把设备自报的构建时间对齐到本次构建时间。
+# 更新器用 ro.build.date.utc（秒）与 updates.json 的 datetime 比较判断新旧，
+# 两者一致才能做到「内核单独更新的包能被识别为更新、装完后不再重复提示」。
+if [[ -n "${BUILD_TIMESTAMP:-}" ]]; then
+  PROPS_TO_SET+=("ro.build.date.utc=${BUILD_TIMESTAMP}")
+  if [[ -n "${BUILD_DATE_HUMAN:-}" ]]; then
+    PROPS_TO_SET+=("ro.build.date=${BUILD_DATE_HUMAN}")
+  fi
+fi
+
+CHANGED=false
+for kv in "${PROPS_TO_SET[@]}"; do
+  key="${kv%%=*}"
+  if grep -qxF "$kv" "$BP_TMP"; then
+    info "  ${key} 已是目标值，跳过"
+    continue
+  fi
+  if grep -q "^${key}=" "$BP_TMP"; then
+    warn "  ${key} 已存在，覆盖为新值"
+    grep -v "^${key}=" "$BP_TMP" > "$BP_TMP.cut" || true
+    cat "$BP_TMP.cut" > "$BP_TMP"
+    rm -f "$BP_TMP.cut"
+  else
+    info "  ${key} 追加"
+  fi
+  printf '%s\n' "$kv" >> "$BP_TMP"
+  CHANGED=true
+done
+
+if [[ "$CHANGED" == "true" ]]; then
   # 写回：删旧 inode → 写入新文件 → 恢复权限位 0644
   debugfs -w -R "rm $PROP_IN_IMG" "$RAW_IMG" >/dev/null 2>&1 || true
   debugfs -w -R "write $BP_TMP $PROP_IN_IMG" "$RAW_IMG" >/dev/null 2>&1 \
     || { err "写入 $PROP_IN_IMG 失败"; exit 1; }
   debugfs -w -R "set_inode_field $PROP_IN_IMG mode 0100644" "$RAW_IMG" >/dev/null 2>&1 || true
-  ok "已追加 lineage.updater.uri"
+  ok "已写回 $PROP_IN_IMG"
+else
+  warn "所有目标属性均已存在，无需写回"
 fi
 e2fsck -f -y "$RAW_IMG" >/dev/null 2>&1 || true
 
@@ -90,11 +131,13 @@ grep -q '^ro\.' "$BP_VERIFY" || {
   err "写回后 $PROP_IN_IMG 丢失 ro.* 属性（原内容被破坏），已中止"
   exit 1
 }
-grep -q "^lineage\.updater\.uri=${UPDATER_BASE_URL}$" "$BP_VERIFY" || {
-  err "写回后未找到 lineage.updater.uri=${UPDATER_BASE_URL}，已中止"
-  exit 1
-}
-ok "校验通过：$PROP_IN_IMG 含原属性 + lineage.updater.uri（共 $(wc -l < "$BP_VERIFY") 行）"
+for kv in "${PROPS_TO_SET[@]}"; do
+  grep -qxF "$kv" "$BP_VERIFY" || {
+    err "写回后未找到目标属性: ${kv}，已中止"
+    exit 1
+  }
+done
+ok "校验通过：$PROP_IN_IMG 含原属性 + ${#PROPS_TO_SET[@]} 项目标属性（共 $(wc -l < "$BP_VERIFY") 行）"
 
 # ---- 4. avb pack（重签 + 重建 hashtree）-------------------------------------
 info "avb pack product.img（重签 + 重建 hashtree）"
@@ -106,6 +149,10 @@ PASS_ARG=()
     --recompute-size "${PASS_ARG[@]}"
 )
 [[ -f "$MODIFY_DIR/product.new.img" ]] || { err "product.new.img 生成失败"; exit 1; }
+
+# 清理中间产物：raw.img 与原始 product.img 都是 2GB 级，留着会把后面的
+# 04（还要解 system/product 做校验）和 05（要铺 4GB 线刷镜像）挤爆磁盘。
+rm -rf "$UNPACK_DIR" "$EXTRACT_DIR/product.img" 2>/dev/null || true
 
 cat >> "$WORK_DIR/upstream.env" <<EOF
 PRODUCT_NEW_IMG='$MODIFY_DIR/product.new.img'

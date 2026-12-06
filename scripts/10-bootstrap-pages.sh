@@ -53,13 +53,34 @@ META="$TMP_DIR/bootstrap-metadata.txt"
 unzip -p "$OTA" META-INF/com/android/metadata > "$META"
 SDK="$(sed -n 's/^post-sdk-level=//p' "$META" | head -n1 || true)"
 PATCH="$(sed -n 's/^post-security-patch-level=//p' "$META" | head -n1 || true)"
-TS="$(sed -n 's/^post-timestamp=//p' "$META" | head -n1 || true)"
-[[ -n "$TS" ]] || TS="$(date +%s)"
-info "post-sdk-level=${SDK:-?} security_patch=${PATCH:-?} timestamp=${TS}"
 
-# tag 形如 24.0-20261127-NIGHTLY-husky，倒数第二段是构建类型
-TYPE_FIELD="$(printf '%s' "$TAG" | awk -F- '{print $(NF-1)}')"
-TYPE_LOWER="$(printf '%s' "$TYPE_FIELD" | tr '[:upper:]' '[:lower:]')"
+# 时间戳必须以「发布说明里记录的构建时间戳」为准：它等于设备上的 ro.build.date.utc，
+# 也就是本项目 05 写进 updates.json 的 datetime。若退回 OTA metadata 的 post-timestamp
+# （上游时间），重建出的 datetime 会变小，纯内核更新的包就会被更新器当成旧包过滤掉。
+TS=""
+TS_SRC=""
+BODY="$(gh release view "$TAG" "${GH_REPO_ARG[@]}" \
+          --json body --jq '.body // empty' 2>/dev/null || true)"
+if [[ -n "$BODY" ]]; then
+  # 只取行首的十进制数字，兼容「1234567890（2026-12-07 01:20:00 UTC）」这类写法
+  TS="$(printf '%s\n' "$BODY" | sed -n 's/^构建时间戳:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n1)"
+  [[ -n "$TS" ]] && TS_SRC="Release 说明里的构建时间戳"
+fi
+if [[ -z "$TS" ]]; then
+  TS="$(sed -n 's/^post-timestamp=//p' "$META" | head -n1 || true)"
+  [[ -n "$TS" ]] && TS_SRC="OTA metadata 的 post-timestamp（上游时间）"
+fi
+if [[ -z "$TS" ]]; then
+  TS="$(date +%s)"
+  TS_SRC="当前时间"
+fi
+info "post-sdk-level=${SDK:-?} security_patch=${PATCH:-?} timestamp=${TS}（来源：${TS_SRC}）"
+
+# tag 形如 24.0-20261127-NIGHTLY-husky[-bluspark-20261111]
+# 构建类型固定在第 3 段；不能用「倒数第二段」，否则带内核后缀时会取到 bluspark
+TYPE_LOWER="$(printf '%s' "$TAG" \
+  | sed -nE 's/^[0-9.]+-[0-9]{8}-([A-Za-z]+)-[a-z0-9_]+(-.*)?$/\1/p' \
+  | tr '[:upper:]' '[:lower:]' | head -n1)"
 [[ -n "$TYPE_LOWER" ]] || TYPE_LOWER="nightly"
 
 # ---- 3. 生成 updates.json ---------------------------------------------------

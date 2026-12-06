@@ -228,6 +228,7 @@ def ident(d):
     f0 = f0 or {}
     return {
         "version": build.get("version") or "",
+        "datetime": build.get("datetime") or 0,
         "sha256": f0.get("sha256") or "",
         "url": f0.get("url") or "",
     }

@@ -21,6 +21,16 @@ resolve_paths
 require_cmd gh
 source "$WORK_DIR/upstream.env"
 
+# 发布说明里要写构建时间戳；缺失说明上游步骤没跑完，直接拒绝发布
+# （宁可这次不发，也不要发一个说明与实包对不上的 release）。
+if [[ -z "${BUILD_TIMESTAMP:-}" || ! "$BUILD_TIMESTAMP" =~ ^[0-9]+$ ]]; then
+  err "BUILD_TIMESTAMP 缺失或不是整数（当前值：${BUILD_TIMESTAMP:-<空>}），拒绝发布"
+  exit 1
+fi
+TS_HUMAN="${BUILD_DATE_HUMAN:-}"
+[[ -n "$TS_HUMAN" ]] || TS_HUMAN="$(date -u -d "@${BUILD_TIMESTAMP}" '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || echo unknown)"
+TS_ISO="$(date -u -d "@${BUILD_TIMESTAMP}" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo unknown)"
+
 AVB_PKMD="$KEYS_DIR/avb_pkmd.bin"
 GH_REPO_ARG=()
 [[ -n "${GITHUB_REPOSITORY:-}" ]] && GH_REPO_ARG=(--repo "$GITHUB_REPOSITORY")
@@ -93,6 +103,9 @@ if [[ -z "$REL_STATE" ]]; then
     --notes "自签名 LineageOS 构建（blu_spark 内核 + 自定义更新源）
 
 OTA 更新源: ${UPDATER_BASE_URL}
+内核版本: ${KERNEL_VERSION:-unknown}
+构建时间戳: ${BUILD_TIMESTAMP}
+构建时间: ${TS_HUMAN}（${TS_ISO}）
 信任根公钥: avb_pkmd.bin（首次回锁 bootloader 前 flash 到 avb_custom_key 分区）
 源码提交: ${GITHUB_REPOSITORY:-本地运行}@${GITHUB_SHA:-unknown}
 " \
