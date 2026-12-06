@@ -92,45 +92,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
-      # 构建成功后才写：构建时间戳是「设备端更新器判断新旧」的唯一依据，
-      # 放在 summary 里方便与设备 getprop 对照核查。
-      # 时间戳文件由 04-patch-ota.sh 在产物级校验通过后写出；缺失说明校验没跑完，
-      # 这里直接失败（此时 release 已经创建，但会以 job 失败的形式暴露出来）。
-      - name: 记录构建时间戳到 build summary
-        if: steps.check.outputs.should_build == 'true'
-        run: |
-          set -euo pipefail
-          f=".work/out/build-timestamp.txt"
-          if [ ! -f "$f" ]; then
-            echo "::error::缺少 $f —— 说明 03/04 的产物级校验没有完成，构建结果不可信"
-            exit 1
-          fi
-          # shellcheck disable=SC1090
-          . "$f"
-          if [ -z "${BUILD_TIMESTAMP:-}" ]; then
-            echo "::error::$f 里没有 BUILD_TIMESTAMP"
-            exit 1
-          fi
-          iso="$(date -u -d "@${BUILD_TIMESTAMP}" '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || echo '?')"
-          {
-            echo ""
-            echo "### 构建时间戳"
-            echo ""
-            echo "| 项目 | 值 |"
-            echo "| --- | --- |"
-            echo "| Unix 秒 | \`${BUILD_TIMESTAMP}\` |"
-            echo "| UTC | ${BUILD_DATE_HUMAN:-$iso} |"
-            echo "| 内核版本 | ${KERNEL_VERSION:-unknown} |"
-            echo "| 版本标签 | \`${UPSTREAM_VERSION:-?}\` |"
-            echo ""
-            echo "设备端核对：\`adb shell getprop ro.build.date.utc\` 应等于 \`${BUILD_TIMESTAMP}\`，"
-            echo "且与 Pages 上 updates.json 的 \`datetime\` 相同。"
-          } >> "$GITHUB_STEP_SUMMARY"
-          echo "已写入构建时间戳：${BUILD_TIMESTAMP}（${BUILD_DATE_HUMAN:-$iso}）"
-        env:
-          KERNEL_VERSION: ${{ steps.check.outputs.kernel_version }}
-          UPSTREAM_VERSION: ${{ steps.check.outputs.upstream_version }}
-
       # ★ 关键：即使本次不构建，也要检查 Pages 是否落后于最新 Release
       - name: 检查 GitHub Pages 状态（无论是否构建）
         id: pages
@@ -159,6 +120,52 @@ jobs:
         uses: actions/upload-pages-artifact@v5
         with:
           path: .work/pages
+
+      # 放在 build job 最后一步 + continue-on-error：这一步只是「呈现」，
+      # 真正的校验在 03/04/05（失败会直接中断，release 根本不会创建）。
+      # 万一这里解析出问题，也绝不能连累 Pages 部署（needs_deploy 已判 true 时）。
+      # 注意：build-timestamp.txt 是机器可读的 key=value，**不是 shell 片段**，
+      # 不要 source 它（值里含空格，source 会把 "Sun Dec 7 ..." 当命令执行）。
+      - name: 记录构建时间戳到 build summary
+        if: steps.check.outputs.should_build == 'true'
+        continue-on-error: true
+        env:
+          KERNEL_VERSION: ${{ steps.check.outputs.kernel_version }}
+          UPSTREAM_VERSION: ${{ steps.check.outputs.upstream_version }}
+        run: |
+          set -uo pipefail
+          f=".work/out/build-timestamp.txt"
+          val() { grep -m1 "^$1=" "$f" 2>/dev/null | cut -d= -f2- | sed "s/^['\"]//;s/['\"]$//"; }
+          if [ ! -f "$f" ]; then
+            echo "::warning::缺少 $f（03/04 可能未完成产物级校验），跳过时间戳汇总"
+            printf '\n### 构建时间戳\n\n未取得：缺少 `%s`\n' "$f" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          ts="$(val BUILD_TIMESTAMP | tr -d '[:space:]')"
+          human="$(val BUILD_DATE_HUMAN)"
+          if [ -z "$ts" ]; then
+            echo "::warning::$f 里没有 BUILD_TIMESTAMP，跳过时间戳汇总"
+            printf '\n### 构建时间戳\n\n未取得：`%s` 缺少 BUILD_TIMESTAMP\n' "$f" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ -z "$human" ]; then
+            human="$(date -u -d "@$ts" '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || echo '?')"
+          fi
+          {
+            echo ""
+            echo "### 构建时间戳"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| Unix 秒 | \`$ts\` |"
+            echo "| UTC | $human |"
+            echo "| 内核版本 | ${KERNEL_VERSION:-unknown} |"
+            echo "| 版本标签 | \`${UPSTREAM_VERSION:-?}\` |"
+            echo ""
+            echo "设备端核对：\`adb shell getprop ro.build.date.utc\` 应等于 \`$ts\`，"
+            echo "且与 Pages 上 updates.json 的 \`datetime\` 相同。"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "已写入构建时间戳：$ts（$human）"
 
   deploy:
     needs: build

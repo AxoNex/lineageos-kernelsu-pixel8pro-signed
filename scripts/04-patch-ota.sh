@@ -168,10 +168,13 @@ fi
 ok "产物属性校验通过：lineage.updater.uri + ro.build.date.utc=${BUILD_TIMESTAMP}"
 rm -rf "$PRODCHECK_DIR"
 
-# 记录本次构建时间戳，供 workflow 的 build summary 与发布说明引用
+# 记录本次构建时间戳，供 workflow 的 build summary 与发布说明引用。
+# 注意：值里可能含空格（BUILD_DATE_HUMAN），因此统一加引号；解析请用 grep/cut，
+# 不要 source（否则未加引号时会把 "Sun Dec 7 ..." 当命令执行，CI 直接 127）。
 {
-  echo "BUILD_TIMESTAMP=${BUILD_TIMESTAMP}"
-  echo "BUILD_DATE_HUMAN=${BUILD_DATE_HUMAN:-}"
+  echo "# machine-readable key=value; parse with grep/cut, do NOT source"
+  echo "BUILD_TIMESTAMP='${BUILD_TIMESTAMP}'"
+  echo "BUILD_DATE_HUMAN='${BUILD_DATE_HUMAN:-}'"
 } > "$OUT_DIR/build-timestamp.txt"
 
 cat >> "$WORK_DIR/upstream.env" <<EOF
