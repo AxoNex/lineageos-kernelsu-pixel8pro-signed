@@ -249,6 +249,10 @@ print("DESIRED_FOUND=" + q("true" if desired else "false"))
 print("DESIRED_VERSION=" + q(desired["version"] if desired else ""))
 print("DESIRED_SHA=" + q(desired["sha256"] if desired else ""))
 print("TARGET_VERSION=" + q(target))
+# 目标内容的构建时间戳：优先用目标 updates.json 的 datetime，取不到再退回线上那份
+print("TARGET_DATETIME=" + q(str((desired["datetime"] if desired else 0)
+                              or (remote["datetime"] if remote else 0)
+                              or "")))
 print("REMOTE_VERSION=" + q(remote["version"] if remote else ""))
 print("REMOTE_SHA=" + q(remote["sha256"] if remote else ""))
 print("REMOTE_BEHIND_LATEST=" + q(behind))
@@ -260,6 +264,7 @@ DESIRED_FOUND="${DESIRED_FOUND:-false}"
 DESIRED_VERSION="${DESIRED_VERSION:-}"
 DESIRED_SHA="${DESIRED_SHA:-}"
 TARGET_VERSION="${TARGET_VERSION:-${LATEST_TAG:-}}"
+TARGET_DATETIME="${TARGET_DATETIME:-}"
 REMOTE_VERSION="${REMOTE_VERSION:-}"
 REMOTE_SHA="${REMOTE_SHA:-}"
 REMOTE_BEHIND_LATEST="${REMOTE_BEHIND_LATEST:-false}"
@@ -313,6 +318,7 @@ if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
   {
     echo "needs_deploy=${NEEDS_DEPLOY}"
     echo "target_version=${TARGET_VERSION}"
+    echo "target_datetime=${TARGET_DATETIME}"
     echo "latest_tag=${LATEST_TAG:-}"
     echo "desired_local=${DESIRED_LOCAL}"
     echo "desired_src=${DESIRED_SRC:-}"
@@ -323,6 +329,13 @@ if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
     echo "pages_build_type=${PAGES_BUILD_TYPE}"
     echo "reason=${REASON}"
   } >> "$GITHUB_OUTPUT"
+fi
+
+if [[ -n "${TARGET_DATETIME:-}" ]]; then
+  TARGET_DATETIME_HUMAN="$(date -u -d "@${TARGET_DATETIME}" '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || echo '')"
+  TARGET_DATETIME_LABEL="${TARGET_DATETIME_HUMAN:-未知}（Unix ${TARGET_DATETIME}）"
+else
+  TARGET_DATETIME_LABEL="（未知）"
 fi
 
 {
@@ -336,6 +349,7 @@ fi
   echo "| 站点地址 | ${PAGES_HTML_URL:-$PAGES_BASE} |"
   echo "| updates.json | ${PAGES_JSON_URL} |"
   echo "| 目标版本 | ${TARGET_VERSION:-（无已发布版本）} |"
+  echo "| 目标版本构建时间 | ${TARGET_DATETIME_LABEL} |"
   echo "| 目标内容来源 | ${DESIRED_SRC:-（未取得 updates.json，仅按 Release tag 判断）} |"
   echo "| 最新 Release | ${LATEST_TAG:-（无）} |"
   echo "| 线上版本 | ${REMOTE_VERSION:-（缺失/无法解析）} |"

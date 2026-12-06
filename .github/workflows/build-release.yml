@@ -126,46 +126,73 @@ jobs:
       # 万一这里解析出问题，也绝不能连累 Pages 部署（needs_deploy 已判 true 时）。
       # 注意：build-timestamp.txt 是机器可读的 key=value，**不是 shell 片段**，
       # 不要 source 它（值里含空格，source 会把 "Sun Dec 7 ..." 当命令执行）。
-      - name: 记录构建时间戳到 build summary
-        if: steps.check.outputs.should_build == 'true'
+      - name: 汇总构建时间戳与线上版本
+        if: always()
         continue-on-error: true
         env:
           KERNEL_VERSION: ${{ steps.check.outputs.kernel_version }}
           UPSTREAM_VERSION: ${{ steps.check.outputs.upstream_version }}
+          SHOULD_BUILD: ${{ steps.check.outputs.should_build }}
+          PAGES_TARGET_VERSION: ${{ steps.pages.outputs.target_version }}
+          PAGES_TARGET_DATETIME: ${{ steps.pages.outputs.target_datetime }}
+          PAGES_REMOTE_VERSION: ${{ steps.pages.outputs.remote_version }}
         run: |
           set -uo pipefail
           f=".work/out/build-timestamp.txt"
           val() { grep -m1 "^$1=" "$f" 2>/dev/null | cut -d= -f2- | sed "s/^['\"]//;s/['\"]$//"; }
-          if [ ! -f "$f" ]; then
-            echo "::warning::缺少 $f（03/04 可能未完成产物级校验），跳过时间戳汇总"
-            printf '\n### 构建时间戳\n\n未取得：缺少 `%s`\n' "$f" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+
+          # ---- 1) 本次构建时间戳（只有真的构建过才会有这个文件）----
+          if [ "${SHOULD_BUILD:-}" = "true" ]; then
+            if [ ! -f "$f" ]; then
+              echo "::warning::缺少 $f（03/04 可能未完成产物级校验），跳过时间戳汇总"
+              printf '\n### 构建时间戳\n\n未取得：缺少 `%s`\n' "$f" >> "$GITHUB_STEP_SUMMARY"
+            else
+              ts="$(val BUILD_TIMESTAMP | tr -d '[:space:]')"
+              human="$(val BUILD_DATE_HUMAN)"
+              if [ -z "$ts" ]; then
+                echo "::warning::$f 里没有 BUILD_TIMESTAMP，跳过时间戳汇总"
+                printf '\n### 构建时间戳\n\n未取得：`%s` 缺少 BUILD_TIMESTAMP\n' "$f" >> "$GITHUB_STEP_SUMMARY"
+              else
+                if [ -z "$human" ]; then
+                  human="$(date -u -d "@$ts" '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || echo '?')"
+                fi
+                {
+                  echo ""
+                  echo "### 构建时间戳"
+                  echo ""
+                  echo "| 项目 | 值 |"
+                  echo "| --- | --- |"
+                  echo "| Unix 秒 | \`$ts\` |"
+                  echo "| UTC | $human |"
+                  echo "| 内核版本 | ${KERNEL_VERSION:-unknown} |"
+                  echo "| 版本标签 | \`${UPSTREAM_VERSION:-?}\` |"
+                  echo ""
+                  echo "设备端核对：\`adb shell getprop ro.build.date.utc\` 应等于 \`$ts\`，"
+                  echo "且与 Pages 上 updates.json 的 \`datetime\` 相同。"
+                } >> "$GITHUB_STEP_SUMMARY"
+                echo "已写入构建时间戳：$ts（$human）"
+              fi
+            fi
           fi
-          ts="$(val BUILD_TIMESTAMP | tr -d '[:space:]')"
-          human="$(val BUILD_DATE_HUMAN)"
-          if [ -z "$ts" ]; then
-            echo "::warning::$f 里没有 BUILD_TIMESTAMP，跳过时间戳汇总"
-            printf '\n### 构建时间戳\n\n未取得：`%s` 缺少 BUILD_TIMESTAMP\n' "$f" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          if [ -z "$human" ]; then
-            human="$(date -u -d "@$ts" '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || echo '?')"
+
+          # ---- 2) 当前线上/目标版本的构建时间（本次没构建时也显示）----
+          tdt="${PAGES_TARGET_DATETIME:-}"
+          if [ -n "$tdt" ]; then
+            th="$(date -u -d "@$tdt" '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || echo '')"
+            ttime="${th:-未知}（Unix ${tdt}）"
+          else
+            ttime="（未知）"
           fi
           {
             echo ""
-            echo "### 构建时间戳"
+            echo "### 当前线上版本"
             echo ""
             echo "| 项目 | 值 |"
             echo "| --- | --- |"
-            echo "| Unix 秒 | \`$ts\` |"
-            echo "| UTC | $human |"
-            echo "| 内核版本 | ${KERNEL_VERSION:-unknown} |"
-            echo "| 版本标签 | \`${UPSTREAM_VERSION:-?}\` |"
-            echo ""
-            echo "设备端核对：\`adb shell getprop ro.build.date.utc\` 应等于 \`$ts\`，"
-            echo "且与 Pages 上 updates.json 的 \`datetime\` 相同。"
+            echo "| 目标版本 | \`${PAGES_TARGET_VERSION:-未知}\` |"
+            echo "| 构建时间 | ${ttime} |"
+            echo "| 线上已发布版本 | \`${PAGES_REMOTE_VERSION:-未知}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "已写入构建时间戳：$ts（$human）"
 
   deploy:
     needs: build
