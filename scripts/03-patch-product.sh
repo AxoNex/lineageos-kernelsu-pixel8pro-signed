@@ -17,7 +17,7 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
-step "03: 修改 product 分区（更新源地址 + 构建时间）"
+step "03: 修改 product 分区（更新源地址 + LineageOS 版本 + 构建时间）"
 resolve_paths
 require_cmds debugfs e2fsck
 
@@ -29,6 +29,13 @@ source "$WORK_DIR/upstream.env"
 if [[ -z "${BUILD_TIMESTAMP:-}" || ! "$BUILD_TIMESTAMP" =~ ^[0-9]+$ ]]; then
   err "BUILD_TIMESTAMP 缺失或不是整数（当前值：${BUILD_TIMESTAMP:-<空>}）"
   err "它必须由 00-check-upstream.sh 写入 upstream.env；请检查该步骤是否成功。"
+  exit 1
+fi
+
+# 关于页显示的 LineageOS 版本取自 ro.lineage.version，本步骤会把它改写成我们自己的
+# 版本串；若为空会把属性写成空值（关于页显示 unknown），因此同样提前拦截。
+if [[ -z "${UPSTREAM_VERSION:-}" ]]; then
+  err "UPSTREAM_VERSION 缺失；它由 00-check-upstream.sh 写入 upstream.env"
   exit 1
 fi
 
@@ -80,6 +87,12 @@ info "已提取 $PROP_IN_IMG（$(wc -l < "$BP_TMP") 行）"
 
 # 要写入/覆盖的属性 -----------------------------------------------------------
 PROPS_TO_SET=("lineage.updater.uri=${UPDATER_BASE_URL}")
+
+# 设置 → 关于手机 → LineageOS 版本：Settings 的 LineageVersionDetailPreferenceController
+# 直接 SystemProperties.get("ro.lineage.version")；该属性由 vendor/lineage 的
+# PRODUCT_PRODUCT_PROPERTIES 落在本文件。更新器不读它（UpdatesRepository.filterUpdates
+# 只用 timestamp / osSdkLevel / releasetype 过滤），所以改这里只影响展示。
+PROPS_TO_SET+=("ro.lineage.version=${UPSTREAM_VERSION}")
 
 # 方案 B：把设备自报的构建时间对齐到本次构建时间。
 # 更新器用 ro.build.date.utc（秒）与 updates.json 的 datetime 比较判断新旧，

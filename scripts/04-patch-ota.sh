@@ -136,7 +136,7 @@ rm -rf "$SYSCHECK_DIR"
 # 03 只校验了「中间产物 raw.img」；这里再对**最终发布物**回读一次：把 OTA 里的
 # product 抽出来、读 /etc/build.prop，确认更新源地址与构建时间戳都在且值正确。
 # 任一项不满足就失败——绝不让设备装上一个「更新源没生效 / 时间戳对不上」的包。
-info "校验产物 product 分区内的属性（更新源地址 + 构建时间戳）"
+info "校验产物 product 分区内的属性（更新源地址 + LineageOS 版本 + 构建时间戳）"
 PRODCHECK_DIR="$TMP_DIR/prodcheck"
 rm -rf "$PRODCHECK_DIR"; mkdir -p "$PRODCHECK_DIR"
 "$AVBROOT_BIN" ota extract -i "$PATCHED_OTA" -d "$PRODCHECK_DIR" -p product
@@ -152,7 +152,7 @@ fi
 [[ -s "$PROP_OUT" ]] || { err "无法从产物 product 分区取出 /etc/build.prop"; exit 1; }
 grep -q '^ro\.' "$PROP_OUT" || { err "产物 product 的 /etc/build.prop 不含 ro.* 属性，疑似内容损坏"; exit 1; }
 
-EXPECT_PROPS=("lineage.updater.uri=${UPDATER_BASE_URL}" "ro.build.date.utc=${BUILD_TIMESTAMP}")
+EXPECT_PROPS=("lineage.updater.uri=${UPDATER_BASE_URL}" "ro.lineage.version=${UPSTREAM_VERSION}" "ro.build.date.utc=${BUILD_TIMESTAMP}")
 for kv in "${EXPECT_PROPS[@]}"; do
   if ! grep -qxF "$kv" "$PROP_OUT"; then
     err "最终 OTA 的 product 分区里缺少属性：${kv}"
@@ -165,7 +165,7 @@ if [[ "$ACTUAL_TS" != "$BUILD_TIMESTAMP" ]]; then
   err "产物内 ro.build.date.utc=${ACTUAL_TS} 与构建时间戳 ${BUILD_TIMESTAMP} 不一致，拒绝发布。"
   exit 1
 fi
-ok "产物属性校验通过：lineage.updater.uri + ro.build.date.utc=${BUILD_TIMESTAMP}"
+ok "产物属性校验通过：lineage.updater.uri + ro.lineage.version=${UPSTREAM_VERSION} + ro.build.date.utc=${BUILD_TIMESTAMP}"
 rm -rf "$PRODCHECK_DIR"
 
 # 记录本次构建时间戳，供 workflow 的 build summary 与发布说明引用。
