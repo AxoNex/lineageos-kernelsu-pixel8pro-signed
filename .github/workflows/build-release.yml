@@ -21,9 +21,13 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: '强制构建（忽略「该版本已发布」检测）'
+        description: '强制构建（已发布版本不能原地重建，需同时填写 rebuild_revision）'
         type: boolean
         default: false
+      rebuild_revision:
+        description: '重建后缀（如 r2）；用于不可变 Release 已发布后重新构建修复版本；留空=不重建同版本'
+        type: string
+        default: ''
       upstream_version:
         description: '指定要打包的上游版本（如 20261120 / 24.0-20261120 / 24.0-20261120-NIGHTLY-husky；留空=最新）'
         type: string
@@ -39,10 +43,6 @@ concurrency:
   group: build-release
   cancel-in-progress: false
 
-env:
-  SIGNING_KEYS: ${{ secrets.SIGNING_KEYS }}
-  KEY_PASSPHRASE: ${{ secrets.KEY_PASSPHRASE }}
-
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -50,10 +50,11 @@ jobs:
       should_build: ${{ steps.check.outputs.should_build }}
       needs_deploy: ${{ steps.pages.outputs.needs_deploy }}
       target_version: ${{ steps.pages.outputs.target_version }}
+      target_sha: ${{ steps.pages.outputs.target_sha }}
       pages_json_url: ${{ steps.pages.outputs.pages_json_url }}
     steps:
       - name: 检出代码
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: 安装依赖
         run: |
@@ -83,6 +84,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
         env:
           FORCE_BUILD: ${{ github.event.inputs.force || 'false' }}
+          REBUILD_REVISION: ${{ github.event.inputs.rebuild_revision }}
           TARGET_VERSION: ${{ github.event.inputs.upstream_version }}
           GH_TOKEN: ${{ github.token }}
 
@@ -91,6 +93,8 @@ jobs:
         run: bash scripts/make_all.sh --skip-check
         env:
           GH_TOKEN: ${{ github.token }}
+          SIGNING_KEYS: ${{ secrets.SIGNING_KEYS }}
+          KEY_PASSPHRASE: ${{ secrets.KEY_PASSPHRASE }}
 
       # ★ 关键：即使本次不构建，也要检查 Pages 是否落后于最新 Release
       - name: 检查 GitHub Pages 状态（无论是否构建）
@@ -105,7 +109,7 @@ jobs:
       # 归档 updates.json（几 KB），供下次「无需构建」的运行复用去比对/重发 Pages
       - name: 归档 updates.json 为工作流产物
         if: steps.pages.outputs.desired_local == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pages-content
           path: .work/pages/updates.json
@@ -113,11 +117,11 @@ jobs:
 
       - name: 配置 Pages
         if: steps.pages.outputs.needs_deploy == 'true'
-        uses: actions/configure-pages@v6
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
 
       - name: 上传 updates.json 为 Pages 产物
         if: steps.pages.outputs.needs_deploy == 'true'
-        uses: actions/upload-pages-artifact@v5
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
         with:
           path: .work/pages
 
@@ -232,7 +236,7 @@ jobs:
       - name: 部署到 GitHub Pages
         id: deployment
         continue-on-error: true
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
         with:
           timeout: 600000
           error_count: 30
@@ -240,7 +244,7 @@ jobs:
       - name: 部署重试（首次失败时）
         id: deployment_retry
         if: steps.deployment.outcome == 'failure'
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
         with:
           timeout: 900000
           error_count: 60
@@ -253,6 +257,7 @@ jobs:
           PAGE_URL: ${{ steps.deployment.outputs.page_url || steps.deployment_retry.outputs.page_url }}
           PAGES_JSON_URL: ${{ needs.build.outputs.pages_json_url }}
           TARGET_VERSION: ${{ needs.build.outputs.target_version }}
+          TARGET_SHA: ${{ needs.build.outputs.target_sha }}
         run: |
           set -uo pipefail
           RESULT="失败"
@@ -260,10 +265,14 @@ jobs:
             RESULT="成功"
           fi
           REMOTE="（读取失败）"
+          REMOTE_SHA=""
           for _ in 1 2 3 4 5; do
             if curl -fsSL --max-time 20 "${PAGES_JSON_URL}?v=$(date +%s-%N)" -o /tmp/u.json 2>/dev/null; then
               REMOTE="$(python3 -c 'import json;d=json.load(open("/tmp/u.json"));print((d[0] or {}).get("version","") if isinstance(d,list) and d else "")' 2>/dev/null || echo '（解析失败）')"
-              [ "$REMOTE" = "${TARGET_VERSION}" ] && break
+              REMOTE_SHA="$(python3 -c 'import json;d=json.load(open("/tmp/u.json"));f=((d[0] or {}).get("files") or [{}])[0] if isinstance(d,list) and d else {};print((f or {}).get("sha256",""))' 2>/dev/null || true)"
+              if [ "$REMOTE" = "${TARGET_VERSION}" ] && { [ -z "${TARGET_SHA}" ] || [ "$REMOTE_SHA" = "${TARGET_SHA}" ]; }; then
+                break
+              fi
             fi
             sleep 20
           done
@@ -279,6 +288,7 @@ jobs:
             echo "| 站点地址 | ${PAGE_URL} |"
             echo "| updates.json | ${PAGES_JSON_URL} |"
             echo "| 回读线上版本 | \`${REMOTE}\` |"
+            echo "| 回读 OTA sha256 | \`${REMOTE_SHA:-（未知）}\` |"
             echo ""
             echo "> 若持续失败，请确认 Settings → Pages → Source = **GitHub Actions**，"
             echo "> 且仓库为 public（免费账户不支持私有仓库的 Pages）。"

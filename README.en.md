@@ -29,7 +29,17 @@ Based on **official LineageOS builds + the blu_spark kernel**, this project uses
 
 > [!NOTE]
 > **About OTA Updates**
-> As of the last update to this document, when using the built-in system updater to update the system, only the `streaming online update` mode can be used. Disabling this feature or importing a local OTA package will cause the update to fail.
+> Every build now writes the same `BUILD_TIMESTAMP` to `updates.json`, the
+> product `ro.build.date.utc`, the OTA metadata `postcondition.timestamp`, and
+> the payload manifest `max_timestamp`. This prevents update_engine from
+> treating a fork build as a downgrade. If an OTA still fails to install,
+> please include the `update_engine` log in the report.
+>
+> **Republishing an existing version**
+> This repository uses immutable GitHub releases, so `force` cannot overwrite a published tag.
+> To fix an already-published version, set `rebuild_revision` (for example `r2`)
+> when dispatching the workflow. The project will create a new tag, asset
+> filenames, and `updates.json`.
 
 ## Additional Information
 

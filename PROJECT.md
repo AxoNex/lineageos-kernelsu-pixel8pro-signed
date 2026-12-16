@@ -38,6 +38,7 @@ avbroot ota patch（重签 + 换 OTA 证书 + 重建 AVB 信任链）
 pixel8pro-rom-toolkit/
 ├── .github/workflows/
 │   ├── build-release.yml      # 定期/手动：检测→构建→签名→发布
+│   ├── bootstrap-pages.yml    # 从一个已发布 Release 重建 updates.json
 │   └── init-keys.yml          # 一次性：生成签名密钥
 ├── scripts/
 │   ├── common.sh              # 公共函数库
@@ -50,7 +51,10 @@ pixel8pro-rom-toolkit/
 │   ├── 05-package.sh          # 线刷包 + updates.json
 │   ├── 06-release.sh          # 发布 Releases
 │   ├── init-keys.sh           # 生成密钥（本地/手动）
-│   └── gen-updates-json.py    # 生成 LineageOS 24 updates.json
+│   ├── gen-updates-json.py    # 生成 LineageOS 24 updates.json
+│   ├── set-ota-timestamps.py  # 写入 OTA metadata / payload 时间戳
+│   ├── verify-ota-timestamps.py   # 校验最终 OTA 内三处时间戳
+│   └── verify-updates-release.py  # 校验 updates.json 与 Release 资产一致
 ├── docs/                      # 中文文档
 ├── config.env.example         # 配置模板
 ├── LICENSE                    # Apache-2.0

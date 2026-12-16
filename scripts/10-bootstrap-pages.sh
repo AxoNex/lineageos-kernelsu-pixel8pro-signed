@@ -54,25 +54,43 @@ unzip -p "$OTA" META-INF/com/android/metadata > "$META"
 SDK="$(sed -n 's/^post-sdk-level=//p' "$META" | head -n1 || true)"
 PATCH="$(sed -n 's/^post-security-patch-level=//p' "$META" | head -n1 || true)"
 
-# 时间戳必须以「发布说明里记录的构建时间戳」为准：它等于设备上的 ro.build.date.utc，
-# 也就是本项目 05 写进 updates.json 的 datetime。若退回 OTA metadata 的 post-timestamp
-# （上游时间），重建出的 datetime 会变小，纯内核更新的包就会被更新器当成旧包过滤掉。
-TS=""
+# 时间戳必须来自这个修复版本写入构建产物的值：它等于设备上的
+# ro.build.date.utc，也等于 updates.json 的 datetime。
+#
+# 不能回退到 OTA metadata 的 post-timestamp（那是上游时间），也不能用当前
+# 时间，否则纯内核更新会被更新器当成旧包过滤掉。优先使用 release 资产里的
+# machine-readable build-timestamp.txt；旧 release 再退回 Release 说明。
+TS="${TARGET_DATETIME:-}"
 TS_SRC=""
-BODY="$(gh release view "$TAG" "${GH_REPO_ARG[@]}" \
-          --json body --jq '.body // empty' 2>/dev/null || true)"
-if [[ -n "$BODY" ]]; then
-  # 只取行首的十进制数字，兼容「1234567890（2026-12-07 01:20:00 UTC）」这类写法
-  TS="$(printf '%s\n' "$BODY" | sed -n 's/^构建时间戳:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n1)"
-  [[ -n "$TS" ]] && TS_SRC="Release 说明里的构建时间戳"
-fi
+[[ -n "$TS" ]] && TS_SRC="TARGET_DATETIME 环境变量"
+
 if [[ -z "$TS" ]]; then
-  TS="$(sed -n 's/^post-timestamp=//p' "$META" | head -n1 || true)"
-  [[ -n "$TS" ]] && TS_SRC="OTA metadata 的 post-timestamp（上游时间）"
+  TS_ASSET_DIR="$TMP_DIR/bootstrap-assets"
+  rm -rf "$TS_ASSET_DIR"
+  mkdir -p "$TS_ASSET_DIR"
+  if gh release download "$TAG" "${GH_REPO_ARG[@]}" \
+       --pattern build-timestamp.txt --dir "$TS_ASSET_DIR" --clobber \
+       >/dev/null 2>&1; then
+    TS="$(sed -n "s/^BUILD_TIMESTAMP='\\([0-9][0-9]*\\)'$/\\1/p" \
+      "$TS_ASSET_DIR/build-timestamp.txt" | head -n1)"
+    [[ -n "$TS" ]] && TS_SRC="Release 资产 build-timestamp.txt"
+  fi
 fi
+
 if [[ -z "$TS" ]]; then
-  TS="$(date +%s)"
-  TS_SRC="当前时间"
+  BODY="$(gh release view "$TAG" "${GH_REPO_ARG[@]}" \
+            --json body --jq '.body // empty' 2>/dev/null || true)"
+  if [[ -n "$BODY" ]]; then
+    # 只取行首的十进制数字，兼容「1234567890（2026-12-07 01:20:00 UTC）」这类写法
+    TS="$(printf '%s\n' "$BODY" | sed -n 's/^构建时间戳:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n1)"
+    [[ -n "$TS" ]] && TS_SRC="Release 说明里的构建时间戳"
+  fi
+fi
+
+if [[ -z "$TS" || ! "$TS" =~ ^[0-9]+$ ]]; then
+  err "无法确定 Release ${TAG} 的构建时间戳"
+  err "请确认该 release 带有 build-timestamp.txt / 构建时间戳，或显式设置 TARGET_DATETIME"
+  exit 1
 fi
 info "post-sdk-level=${SDK:-?} security_patch=${PATCH:-?} timestamp=${TS}（来源：${TS_SRC}）"
 

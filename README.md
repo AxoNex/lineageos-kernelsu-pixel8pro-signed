@@ -29,7 +29,16 @@
 
 > [!NOTE]
 > **关于 OTA 更新**
-> 截至本文档更新，使用系统自带更新器更新系统，仅可使用 `流式在线更新` 模式，关闭此功能或导入本地OTA包均会导致更新失败
+> 构建时会把同一个 `BUILD_TIMESTAMP` 同时写入 `updates.json`、product 的
+> `ro.build.date.utc`、OTA metadata 的 `postcondition.timestamp` 和 payload
+> manifest 的 `max_timestamp`，避免 update_engine 把新包误判为降级。此前
+> 因这些时间戳不一致导致的系统更新失败已修复；若仍失败，请附 `update_engine`
+> 日志反馈。
+>
+> **重新发布同一版本**
+> 本仓库启用了 GitHub Release 的 immutable 保护，不能用 `force` 覆盖已发布的 tag。需要修复已发布
+> 版本时，在 workflow_dispatch 中把 `rebuild_revision` 填成新后缀（例如 `r2`），
+> 项目会生成新的 tag、文件名和 `updates.json`。
 
 
 ## 额外信息

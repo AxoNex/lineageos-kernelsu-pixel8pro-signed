@@ -8,7 +8,8 @@
 #    2. 先建 **草稿** release：草稿阶段 GitHub 不会创建 git tag。
 #    3. 上传全部资产（草稿上传失败会中断，草稿保持草稿，tag 仍不存在）。
 #    4. 资产齐全后才 --draft=false 发布，此时才真正创建 tag。
-#  已发布的 release 受 immutable 保护，重复运行只会跳过或告警，不会中断流水线。
+#  已发布的 release 受 immutable 保护；如果本地新构建的资产与已发布资产
+#  不一致，这里会直接失败，绝不能继续让 Pages 指向错误的资产。
 #
 #  注意：GitHub Pages 的 updates.json 不进 Release（由 workflow 的
 #  upload-artifact / upload-pages-artifact 处理），本脚本只负责 Releases 资产。
@@ -43,6 +44,8 @@ TARGET_ARG=()
 # 证书指纹清单（由 04 生成）：方便随时比对设备上实际信任的 otacerts
 EXTRA_ASSETS=()
 [[ -f "$OUT_DIR/otacert-fingerprints.txt" ]] && EXTRA_ASSETS+=("$OUT_DIR/otacert-fingerprints.txt")
+# 机器可读的构建时间戳：10-bootstrap-pages.sh 会优先读取它，避免解析 Release 说明。
+EXTRA_ASSETS+=("$OUT_DIR/build-timestamp.txt")
 
 file_size() { stat -c%s "$1" 2>/dev/null || stat -f%z "$1" 2>/dev/null || wc -c <"$1"; }
 
@@ -63,6 +66,11 @@ for f in "$PATCHED_OTA" "$FASTBOOT_ZIP" "$AVB_PKMD"; do
   fi
   ok "  $(basename "$f")  ${sz} 字节"
 done
+
+if [[ ! -s "$OUT_DIR/build-timestamp.txt" ]]; then
+  err "缺少机器可读的构建时间戳: $OUT_DIR/build-timestamp.txt"
+  PREFLIGHT_FAIL=1
+fi
 
 # OTA 结构完整性：必须是可读 zip 且含 payload.bin
 if [[ -f "$PATCHED_OTA" ]] && ! python3 -c 'import sys, zipfile
@@ -114,7 +122,7 @@ OTA 更新源: ${UPDATER_BASE_URL}
   REL_STATE="draft"
 fi
 
-# ---- 4. 计算待上传资产 ------------------------------------------------------
+# ---- 4. 计算待上传资产 / 校验已发布资产 ------------------------------------
 REQUIRED=("$PATCHED_OTA" "$FASTBOOT_ZIP" "$AVB_PKMD#avb_pkmd.bin")
 for f in "${EXTRA_ASSETS[@]}"; do REQUIRED+=("$f"); done
 
@@ -123,26 +131,68 @@ if [[ "$REL_STATE" == "draft" ]]; then
   # 草稿：无法通过 gh release view 查到资产，直接全量上传（--clobber 覆盖）
   UPLOAD=("${REQUIRED[@]}")
 else
-  HAVE_ASSETS="$(gh release view "$UPSTREAM_VERSION" "${GH_REPO_ARG[@]}" \
-                   --json assets --jq '.assets[].name' 2>/dev/null || true)"
+  # 已发布 Release：必须逐个核对资产名、大小和摘要。本仓库已启用 immutable release，
+  # 如果本次构建产物与已发布资产不同，说明 00 的“已发布”保护失效或有人
+  # 强行重建了同一 tag。此时必须失败，否则 09 会把新 updates.json 部署到
+  # Pages，而设备下载到的仍是旧资产。
+  RELEASE_JSON=""
+  if [[ -n "${GITHUB_REPOSITORY:-}" ]]; then
+    RELEASE_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${UPSTREAM_VERSION}" 2>/dev/null || true)"
+  else
+    RELEASE_JSON="$(gh release view "$UPSTREAM_VERSION" "${GH_REPO_ARG[@]}" \
+                      --json assets 2>/dev/null || true)"
+  fi
+  [[ -n "$RELEASE_JSON" ]] || { err "无法读取已发布 Release ${UPSTREAM_VERSION} 的资产列表"; exit 1; }
+
+  ASSET_ROWS="$(printf '%s' "$RELEASE_JSON" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+for a in d.get("assets") or []:
+    print("{}\t{}\t{}".format(a.get("name", ""), a.get("size", 0), a.get("digest") or ""))
+' 2>/dev/null || true)"
+  [[ -n "$ASSET_ROWS" ]] || { err "Release ${UPSTREAM_VERSION} 的资产列表为空或解析失败"; exit 1; }
+
   for f in "${REQUIRED[@]}"; do
-    grep -qxF "$(basename "${f%%#*}")" <<<"$HAVE_ASSETS" || UPLOAD+=("$f")
+    local_file="${f%%#*}"
+    asset_name="$(basename "$local_file")"
+    row="$(printf '%s\n' "$ASSET_ROWS" | awk -F '\t' -v n="$asset_name" '$1 == n { print; exit }')"
+    if [[ -z "$row" ]]; then
+      err "已发布 Release ${UPSTREAM_VERSION} 缺少资产: ${asset_name}"
+      err "已发布 Release 不可原地替换；请使用新的 rebuild_revision 重新发布。"
+      exit 1
+    fi
+
+    remote_size="$(printf '%s' "$row" | cut -f2)"
+    remote_digest="$(printf '%s' "$row" | cut -f3)"
+    local_size="$(file_size "$local_file")"
+    if [[ "$remote_size" != "$local_size" ]]; then
+      err "已发布资产 ${asset_name} 大小不一致：Release=${remote_size}，本次构建=${local_size}"
+      exit 1
+    fi
+
+    if [[ "$remote_digest" == sha256:* ]]; then
+      local_sha="$(sha256_of "$local_file")"
+      if [[ "$local_sha" != "${remote_digest#sha256:}" ]]; then
+        err "已发布资产 ${asset_name} 摘要不一致：Release=${remote_digest}，本次构建=sha256:${local_sha}"
+        exit 1
+      fi
+    else
+      warn "Release 资产 ${asset_name} 没有 sha256 digest，仅校验了大小"
+    fi
   done
 fi
 
 # ---- 5. 上传 ----------------------------------------------------------------
 if [[ ${#UPLOAD[@]} -gt 0 ]]; then
-  info "上传 ${#UPLOAD[@]} 个资产"
-  if [[ "$REL_STATE" == "draft" ]]; then
-    # 草稿：上传失败必须中断，否则会把残缺 release 发布出去
-    gh release upload "$UPSTREAM_VERSION" "${UPLOAD[@]}" --clobber "${GH_REPO_ARG[@]}"
-  else
-    # 已发布（不可变）：尽力补齐，失败只告警，不中断流水线
-    if ! gh release upload "$UPSTREAM_VERSION" "${UPLOAD[@]}" --clobber "${GH_REPO_ARG[@]}"; then
-      warn "无法向已发布的 Release 追加资产（多为 immutable 限制），本次跳过"
-      for f in "${UPLOAD[@]}"; do warn "  缺失: $(basename "${f%%#*}")"; done
-    fi
+  # 能走到上传分支的只有草稿 Release；已发布 Release 的资产已在上面逐项校验，
+  # 不会在 UPLOAD 里。这里再拦截一次，避免向 immutable release 写资产。
+  if [[ "$REL_STATE" != "draft" ]]; then
+    err "内部错误：已发布 Release 不应再上传资产（${UPSTREAM_VERSION}）"
+    exit 1
   fi
+  info "上传 ${#UPLOAD[@]} 个资产"
+  # 草稿：上传失败必须中断，否则会把残缺 release 发布出去
+  gh release upload "$UPSTREAM_VERSION" "${UPLOAD[@]}" --clobber "${GH_REPO_ARG[@]}"
 else
   info "资产已齐全，无需上传"
 fi

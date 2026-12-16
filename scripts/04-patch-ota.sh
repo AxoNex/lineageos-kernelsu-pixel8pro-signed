@@ -168,6 +168,58 @@ fi
 ok "产物属性校验通过：lineage.updater.uri + ro.lineage.version=${UPSTREAM_VERSION} + ro.build.date.utc=${BUILD_TIMESTAMP}"
 rm -rf "$PRODCHECK_DIR"
 
+# ---- 产物级校验 4：同步 OTA metadata / payload manifest 的构建时间戳 --------
+# AOSP 生成 OTA 时，payload manifest 的 max_timestamp 来自 OTA metadata 的
+# postcondition.timestamp。本项目只改了 product 的 ro.build.date.utc，而
+# avbroot ota patch 会保留上游 OTA 的上述两个值。若不改：
+#   * 更新器（看 updates.json.datetime）会认为有新版本；
+#   * update_engine（看 payload.max_timestamp）会认为目标比当前系统旧，报
+#     kPayloadTimestampError (51)。
+# 同时有多个 kernel-only 重建包时，上一版用户都会被挡住。因此这里用 avbroot
+# 重新打包一次，把 OTA metadata 和 payload manifest 都写成 BUILD_TIMESTAMP，
+# 然后再重新签 payload 与整个 OTA zip。
+info "同步 OTA metadata / payload manifest 的构建时间戳（需要重新压缩 payload，耗时较长）"
+TIMESTAMP_REPACK_DIR="$TMP_DIR/timestamp-repack"
+rm -rf "$TIMESTAMP_REPACK_DIR"
+mkdir -p "$TIMESTAMP_REPACK_DIR"
+
+"$AVBROOT_BIN" zip unpack -i "$PATCHED_OTA" --payload \
+  --output-info "$TIMESTAMP_REPACK_DIR/ota.toml" \
+  --output-files "$TIMESTAMP_REPACK_DIR/ota_files" \
+  --output-payload-info "$TIMESTAMP_REPACK_DIR/payload.toml" \
+  --output-payload-images "$TIMESTAMP_REPACK_DIR/payload_images"
+
+python3 "$TOOLKIT_ROOT/scripts/set-ota-timestamps.py" \
+  --ota-info "$TIMESTAMP_REPACK_DIR/ota.toml" \
+  --payload-info "$TIMESTAMP_REPACK_DIR/payload.toml" \
+  --timestamp "$BUILD_TIMESTAMP"
+
+PACK_OTA_ARG=()
+if [[ -n "${KEY_PASSPHRASE:-}" ]]; then
+  PACK_OTA_ARG=(--pass-env-var KEY_PASSPHRASE)
+fi
+
+PATCHED_OTA_TIMESTAMPED="${PATCHED_OTA}.timestamped"
+rm -f "$PATCHED_OTA_TIMESTAMPED"
+"$AVBROOT_BIN" zip pack --payload -o "$PATCHED_OTA_TIMESTAMPED" \
+  --input-info "$TIMESTAMP_REPACK_DIR/ota.toml" \
+  --input-files "$TIMESTAMP_REPACK_DIR/ota_files" \
+  --input-payload-info "$TIMESTAMP_REPACK_DIR/payload.toml" \
+  --input-payload-images "$TIMESTAMP_REPACK_DIR/payload_images" \
+  -k "$OTA_KEY" -c "$OTA_CRT" \
+  "${PACK_OTA_ARG[@]}"
+
+info "校验时间戳重新打包后的 OTA 签名"
+"$AVBROOT_BIN" ota verify -i "$PATCHED_OTA_TIMESTAMPED" \
+  --cert-ota "$OTA_CRT" --public-key-avb "$AVB_PKMD"
+
+python3 "$TOOLKIT_ROOT/scripts/verify-ota-timestamps.py" \
+  --ota "$PATCHED_OTA_TIMESTAMPED" --timestamp "$BUILD_TIMESTAMP"
+
+mv "$PATCHED_OTA_TIMESTAMPED" "$PATCHED_OTA"
+rm -rf "$TIMESTAMP_REPACK_DIR"
+ok "OTA metadata 与 payload manifest 的时间戳已统一为 ${BUILD_TIMESTAMP}"
+
 # 记录本次构建时间戳，供 workflow 的 build summary 与发布说明引用。
 # 注意：值里可能含空格（BUILD_DATE_HUMAN），因此统一加引号；解析请用 grep/cut，
 # 不要 source（否则未加引号时会把 "Sun Dec 7 ..." 当命令执行，CI 直接 127）。

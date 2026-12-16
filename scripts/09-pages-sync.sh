@@ -57,10 +57,55 @@ fi
 # 最新 Release 的 tag；本项目的 tag 就等于版本号
 LATEST_TAG="${UPSTREAM_VERSION:-}"
 if [[ -z "$LATEST_TAG" ]]; then
-  LATEST_TAG="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 \
-                 --json tagName --jq '.[0].tagName // empty' 2>/dev/null || true)"
+  TAGS_JSON="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 \
+                 --json tagName,isDraft,publishedAt 2>/dev/null || true)"
+  LATEST_TAG="$(printf '%s' "$TAGS_JSON" | python3 -c '
+import json, sys
+try:
+    rows = json.load(sys.stdin)
+except Exception:
+    rows = []
+rows = [r for r in rows if isinstance(r, dict) and r.get("publishedAt") and not r.get("isDraft")]
+rows.sort(key=lambda r: r.get("publishedAt") or "", reverse=True)
+print(rows[0].get("tagName", "") if rows else "")
+' 2>/dev/null || true)"
 fi
 info "最新 Release tag：${LATEST_TAG:-（无）}"
+
+# ---- 2.5 目标 Release 必须已经发布，才允许更新 Pages -----------------------
+# 不能用 upstream.env 的 UPSTREAM_VERSION 直接当作“已发布版本”：构建失败时
+# 它可能指向一个草稿/不存在的 tag。必须通过 Release API 确认 draft=false，
+# 并且稍后核对 updates.json 与 Release 资产摘要完全一致。
+RELEASE_JSON="$TMP_DIR/release.json"
+RELEASE_READY=false
+if [[ -n "$LATEST_TAG" ]]; then
+  if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${LATEST_TAG}" \
+       > "$RELEASE_JSON" 2>"$TMP_DIR/release-api.err"; then
+    RELEASE_READY="$(python3 - "$RELEASE_JSON" "$LATEST_TAG" <<'PY'
+import json
+import sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    print("false")
+    sys.exit(0)
+print("true" if d.get("draft") is False and d.get("tag_name") == sys.argv[2] else "false")
+PY
+)"
+  else
+    warn "无法读取 Release ${LATEST_TAG}：$(head -n1 "$TMP_DIR/release-api.err" 2>/dev/null || echo '未知错误')"
+  fi
+fi
+if [[ -n "$LATEST_TAG" && "$RELEASE_READY" != "true" ]]; then
+  warn "目标 Release ${LATEST_TAG} 尚未发布或无法验证，本次不会部署 Pages"
+fi
+
+verify_updates_file() {
+  local updates="$1"
+  [[ "$RELEASE_READY" == "true" ]] || return 1
+  python3 "$TOOLKIT_ROOT/scripts/verify-updates-release.py" \
+    --updates "$updates" --release "$RELEASE_JSON" --tag "$LATEST_TAG"
+}
 
 DESIRED_JSON="$PAGES_DIR/updates.json"
 DESIRED_SRC=""
@@ -71,10 +116,12 @@ DESIRED_SRC=""
 fetch_updates_from_artifacts() {
   local rid src ver runs errf first_err
   [[ -n "$LATEST_TAG" ]] || return 1
+  [[ "$RELEASE_READY" == "true" ]] || return 1
   errf="$TMP_DIR/gh-run.err"
 
   runs="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow build-release.yml \
-            --limit 10 --json databaseId --jq '.[].databaseId' \
+            --limit 10 --json databaseId,conclusion \
+            --jq '.[] | select(.conclusion == "success") | .databaseId' \
             2>"$errf" || true)"
   if [[ -z "$runs" ]]; then
     warn "无法列出历史运行（复用归档失败）：$(head -n1 "$errf" 2>/dev/null || echo '未知原因')"
@@ -95,6 +142,10 @@ fetch_updates_from_artifacts() {
     ver="$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print((d[0] or {}).get("version","") if isinstance(d,list) and d else "")' "$src/updates.json" 2>/dev/null || true)"
     if [[ "$ver" != "$LATEST_TAG" ]]; then
       info "跳过运行 $rid 的归档（版本 ${ver:-未知} ≠ 最新 Release ${LATEST_TAG}）"
+      continue
+    fi
+    if ! verify_updates_file "$src/updates.json" >/dev/null 2>&1; then
+      info "跳过运行 $rid 的归档（updates.json 与 Release ${LATEST_TAG} 资产不一致）"
       continue
     fi
     mkdir -p "$PAGES_DIR"
@@ -184,7 +235,8 @@ except Exception:
     print("")' "$REMOTE_JSON" 2>/dev/null || true)"
 fi
 
-if [[ -z "$DESIRED_SRC" && -n "$LATEST_TAG" && "${RECONSTRUCT_FROM_RELEASE:-false}" == "true" ]] \
+if [[ "$RELEASE_READY" == "true" && -z "$DESIRED_SRC" && -n "$LATEST_TAG" \
+      && "${RECONSTRUCT_FROM_RELEASE:-false}" == "true" ]] \
    && { [[ "$REMOTE_OK" -eq 0 ]] || [[ "$REMOTE_VERSION_HINT" != "$LATEST_TAG" ]]; }; then
   warn "未取到 updates.json 且线上为 ${REMOTE_VERSION_HINT:-（缺失）}，改用 Release ${LATEST_TAG} 的 OTA 现场重建（需下载约 1.5GB）"
   if TARGET_VERSION="$LATEST_TAG" bash "$TOOLKIT_ROOT/scripts/10-bootstrap-pages.sh"; then
@@ -269,20 +321,34 @@ REMOTE_VERSION="${REMOTE_VERSION:-}"
 REMOTE_SHA="${REMOTE_SHA:-}"
 REMOTE_BEHIND_LATEST="${REMOTE_BEHIND_LATEST:-false}"
 COMPUTED_NEEDS_DEPLOY="${COMPUTED_NEEDS_DEPLOY:-false}"
+TARGET_SHA="${DESIRED_SHA:-}"
+
+DESIRED_VERIFIED=false
+if [[ "$DESIRED_FOUND" == "true" && "$RELEASE_READY" == "true" ]]; then
+  if verify_updates_file "$DESIRED_JSON" >/dev/null 2>&1; then
+    DESIRED_VERIFIED=true
+  else
+    warn "updates.json 与 Release ${LATEST_TAG} 的资产不一致，禁止部署"
+  fi
+fi
 
 # ---- 6. 结论 ----------------------------------------------------------------
 NEEDS_DEPLOY="false"
 REASON=""
 if [[ "$PAGES_STATE" != "enabled" ]]; then
   REASON="Pages 未启用：请在 Settings → Pages 把 Source 设为 GitHub Actions"
+elif [[ -z "$LATEST_TAG" ]]; then
+  REASON="仓库尚无 Release，跳过部署"
+elif [[ "$RELEASE_READY" != "true" ]]; then
+  REASON="目标 Release ${LATEST_TAG} 尚未发布或无法验证，跳过部署"
 elif [[ "$DESIRED_FOUND" != "true" ]]; then
   if [[ "$REMOTE_BEHIND_LATEST" == "true" ]]; then
     REASON="线上版本 ${REMOTE_VERSION:-（缺失）} 落后于最新 Release ${LATEST_TAG}，但本次没有可复用的 updates.json，无法自动重部署（重新构建一次即可修复）"
-  elif [[ -n "$LATEST_TAG" ]]; then
-    REASON="线上已与最新 Release ${LATEST_TAG} 一致，无需重新部署"
   else
-    REASON="仓库尚无 Release，跳过部署"
+    REASON="线上已与最新 Release ${LATEST_TAG} 一致，无需重新部署"
   fi
+elif [[ "$DESIRED_VERIFIED" != "true" ]]; then
+  REASON="updates.json 与目标 Release 的资产校验失败，跳过部署"
 elif [[ "$COMPUTED_NEEDS_DEPLOY" == "true" ]]; then
   NEEDS_DEPLOY="true"
   if [[ -z "$REMOTE_SHA" ]]; then
@@ -298,7 +364,7 @@ ok "Pages 判定：needs_deploy=${NEEDS_DEPLOY}（${REASON}）"
 
 # 线上落后但本次没有可用内容 —— 在运行页面上给一条显眼的 warning 注解
 if [[ "$NEEDS_DEPLOY" != "true" && "$REMOTE_BEHIND_LATEST" == "true" ]]; then
-  echo "::warning::线上版本 ${REMOTE_VERSION:-（缺失）} 落后于最新 Release ${LATEST_TAG}，但本次没有可用的 updates.json；可运行 Bootstrap Pages 工作流，或用 force 重新构建一次"
+  echo "::warning::线上版本 ${REMOTE_VERSION:-（缺失）} 落后于最新 Release ${LATEST_TAG}，但本次没有可用的 updates.json；可运行 Bootstrap Pages 工作流，或按新的 rebuild_revision 重新发布"
 fi
 
 # ---- 7. 供 upload-pages-artifact 使用的最小站点首页 -------------------------
@@ -319,7 +385,10 @@ if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
     echo "needs_deploy=${NEEDS_DEPLOY}"
     echo "target_version=${TARGET_VERSION}"
     echo "target_datetime=${TARGET_DATETIME}"
+    echo "target_sha=${TARGET_SHA}"
     echo "latest_tag=${LATEST_TAG:-}"
+    echo "release_ready=${RELEASE_READY}"
+    echo "desired_verified=${DESIRED_VERIFIED}"
     echo "desired_local=${DESIRED_LOCAL}"
     echo "desired_src=${DESIRED_SRC:-}"
     echo "remote_version=${REMOTE_VERSION}"
@@ -352,6 +421,9 @@ fi
   echo "| 目标版本构建时间 | ${TARGET_DATETIME_LABEL} |"
   echo "| 目标内容来源 | ${DESIRED_SRC:-（未取得 updates.json，仅按 Release tag 判断）} |"
   echo "| 最新 Release | ${LATEST_TAG:-（无）} |"
+  echo "| Release 已发布且已验证 | ${RELEASE_READY} |"
+  echo "| updates.json 与 Release 资产一致 | ${DESIRED_VERIFIED} |"
+  echo "| 目标 OTA sha256 | ${TARGET_SHA:-（未知）} |"
   echo "| 线上版本 | ${REMOTE_VERSION:-（缺失/无法解析）} |"
   echo "| 是否需要部署 | ${NEEDS_DEPLOY} |"
   echo "| 判定 | ${REASON} |"

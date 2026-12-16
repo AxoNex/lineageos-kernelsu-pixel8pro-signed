@@ -18,6 +18,14 @@ source "$WORK_DIR/upstream.env"
 
 AVB_PKMD="$KEYS_DIR/avb_pkmd.bin"
 
+# ---- 0. 最终产物时间戳兜底校验 ---------------------------------------------
+# 04 已经改过并校验过 OTA metadata / payload manifest；这里再确认最终发布
+# 的 zip 确实同时带有 BUILD_TIMESTAMP。即使产物被替换或中间步骤出错，也不能
+# 生成一个“更新器认为新、update_engine 认为旧”的 updates.json。
+info "校验最终 OTA 的 metadata / payload 时间戳"
+python3 "$TOOLKIT_ROOT/scripts/verify-ota-timestamps.py" \
+  --ota "$PATCHED_OTA" --timestamp "$BUILD_TIMESTAMP"
+
 # ---- 1. 提取线刷镜像 --------------------------------------------------------
 info "提取线刷镜像（--all 提取全部分区 + --fastboot 生成 fastboot-info.txt）"
 FASTBOOT_DIR="$OUT_DIR/fastboot"

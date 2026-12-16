@@ -12,6 +12,11 @@ on:
         required: false
         default: ''
         type: string
+      datetime:
+        description: '构建时间戳（Unix 秒）；留空=读取 Release 的 build-timestamp.txt/说明'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -30,7 +35,7 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: 检出
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: 安装依赖
         run: |
@@ -43,26 +48,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_VERSION: ${{ github.event.inputs.version }}
+          TARGET_DATETIME: ${{ github.event.inputs.datetime }}
 
       # 与 build-release.yml 同名，方便后续「无需构建」的运行复用
       - name: 归档 updates.json 为工作流产物
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pages-content
           path: .work/pages/updates.json
           retention-days: 90
 
       - name: 配置 Pages
-        uses: actions/configure-pages@v6
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
 
       - name: 上传 Pages 产物
-        uses: actions/upload-pages-artifact@v5
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
         with:
           path: .work/pages
 
       - name: 部署到 Pages
         id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
         with:
           timeout: 600000
           error_count: 30
