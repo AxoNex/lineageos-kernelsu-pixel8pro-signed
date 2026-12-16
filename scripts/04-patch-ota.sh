@@ -176,26 +176,30 @@ rm -rf "$PRODCHECK_DIR"
 #   * update_engine（看 payload.max_timestamp）会认为目标比当前系统旧，报
 #     kPayloadTimestampError (51)。
 # 同时有多个 kernel-only 重建包时，上一版用户都会被挡住。因此这里用 avbroot
-# 重新打包一次，把 OTA metadata 和 payload manifest 都写成 BUILD_TIMESTAMP，
-# 然后再重新签 payload 与整个 OTA zip。
-info "同步 OTA metadata / payload manifest 的构建时间戳（需要重新压缩 payload，耗时较长）"
+# 解出 OTA 文件；只改 OTA metadata 和 payload header 的时间戳，再用 payload
+# repack 重新签名，最后用 zip pack 重算 care_map 并签整个 OTA。
+#
+# 注意不要用 `zip pack --payload` 来做这一步：该 OTA 的
+# dynamic_partition_metadata.vabc_enabled 未设置，avbroot 的
+# pack_payload 会因此生成空 care_map，随后 ota verify 报
+# "Care map does not match"。这里的 payload repack 不重压分区，
+# zip pack（不带 --payload）走 full-payload 的 care_map 生成路径。
+info "同步 OTA metadata / payload manifest 的构建时间戳（不重压分区镜像）"
 TIMESTAMP_REPACK_DIR="$TMP_DIR/timestamp-repack"
 rm -rf "$TIMESTAMP_REPACK_DIR"
 mkdir -p "$TIMESTAMP_REPACK_DIR"
 
-# -q 不是可选项：avbroot 的 zip pack/unpack --payload 默认会把完整
-# PayloadHeader 以 Debug 格式打印出来（本项目约 26 个分区、2471 个操作，
-# 一次就是约 14.8 万行），解包和打包各打印一次会淹没 GitHub Actions 日志，
-# 让真正的错误无法定位。这里只保留 avbroot 的短日志。
-"$AVBROOT_BIN" zip unpack -q -i "$PATCHED_OTA" --payload \
+# 不使用 --payload：只需要 payload.bin 和 OTA 里的其它文件，不解出 26 个
+# 分区镜像（约 4.8 GiB），避免 runner 磁盘被撑爆。
+# 这些 avbroot 命令都带 -q；否则它会以 Debug 格式打印完整 PayloadHeader，
+# 本项目一次约 14.8 万行，会淹没真正的错误。
+"$AVBROOT_BIN" zip unpack -q -i "$PATCHED_OTA" \
   --output-info "$TIMESTAMP_REPACK_DIR/ota.toml" \
-  --output-files "$TIMESTAMP_REPACK_DIR/ota_files" \
-  --output-payload-info "$TIMESTAMP_REPACK_DIR/payload.toml" \
-  --output-payload-images "$TIMESTAMP_REPACK_DIR/payload_images"
+  --output-files "$TIMESTAMP_REPACK_DIR/ota_files"
 
 python3 "$TOOLKIT_ROOT/scripts/set-ota-timestamps.py" \
   --ota-info "$TIMESTAMP_REPACK_DIR/ota.toml" \
-  --payload-info "$TIMESTAMP_REPACK_DIR/payload.toml" \
+  --payload-bin "$TIMESTAMP_REPACK_DIR/ota_files/payload.bin" \
   --timestamp "$BUILD_TIMESTAMP"
 
 PACK_OTA_ARG=()
@@ -203,13 +207,25 @@ if [[ -n "${KEY_PASSPHRASE:-}" ]]; then
   PACK_OTA_ARG=(--pass-env-var KEY_PASSPHRASE)
 fi
 
+# payload repack 只重新计算头部/签名并原样复制压缩后的 blob，不重压任何
+# 分区镜像。set-ota-timestamps.py 改的 max_timestamp 会在这里一起被签名。
+"$AVBROOT_BIN" payload repack -q \
+  -i "$TIMESTAMP_REPACK_DIR/ota_files/payload.bin" \
+  -o "$TIMESTAMP_REPACK_DIR/payload.bin.new" \
+  -O "$TIMESTAMP_REPACK_DIR/payload_properties.txt" \
+  -k "$OTA_KEY" \
+  "${PACK_OTA_ARG[@]}"
+
+mv -f "$TIMESTAMP_REPACK_DIR/payload.bin.new" \
+  "$TIMESTAMP_REPACK_DIR/ota_files/payload.bin"
+mv -f "$TIMESTAMP_REPACK_DIR/payload_properties.txt" \
+  "$TIMESTAMP_REPACK_DIR/ota_files/payload_properties.txt"
+
 PATCHED_OTA_TIMESTAMPED="${PATCHED_OTA}.timestamped"
 rm -f "$PATCHED_OTA_TIMESTAMPED"
-"$AVBROOT_BIN" zip pack -q --payload -o "$PATCHED_OTA_TIMESTAMPED" \
+"$AVBROOT_BIN" zip pack -q -o "$PATCHED_OTA_TIMESTAMPED" \
   --input-info "$TIMESTAMP_REPACK_DIR/ota.toml" \
   --input-files "$TIMESTAMP_REPACK_DIR/ota_files" \
-  --input-payload-info "$TIMESTAMP_REPACK_DIR/payload.toml" \
-  --input-payload-images "$TIMESTAMP_REPACK_DIR/payload_images" \
   -k "$OTA_KEY" -c "$OTA_CRT" \
   "${PACK_OTA_ARG[@]}"
 
