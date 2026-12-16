@@ -183,7 +183,11 @@ TIMESTAMP_REPACK_DIR="$TMP_DIR/timestamp-repack"
 rm -rf "$TIMESTAMP_REPACK_DIR"
 mkdir -p "$TIMESTAMP_REPACK_DIR"
 
-"$AVBROOT_BIN" zip unpack -i "$PATCHED_OTA" --payload \
+# -q 不是可选项：avbroot 的 zip pack/unpack --payload 默认会把完整
+# PayloadHeader 以 Debug 格式打印出来（本项目约 26 个分区、2471 个操作，
+# 一次就是约 14.8 万行），解包和打包各打印一次会淹没 GitHub Actions 日志，
+# 让真正的错误无法定位。这里只保留 avbroot 的短日志。
+"$AVBROOT_BIN" zip unpack -q -i "$PATCHED_OTA" --payload \
   --output-info "$TIMESTAMP_REPACK_DIR/ota.toml" \
   --output-files "$TIMESTAMP_REPACK_DIR/ota_files" \
   --output-payload-info "$TIMESTAMP_REPACK_DIR/payload.toml" \
@@ -201,7 +205,7 @@ fi
 
 PATCHED_OTA_TIMESTAMPED="${PATCHED_OTA}.timestamped"
 rm -f "$PATCHED_OTA_TIMESTAMPED"
-"$AVBROOT_BIN" zip pack --payload -o "$PATCHED_OTA_TIMESTAMPED" \
+"$AVBROOT_BIN" zip pack -q --payload -o "$PATCHED_OTA_TIMESTAMPED" \
   --input-info "$TIMESTAMP_REPACK_DIR/ota.toml" \
   --input-files "$TIMESTAMP_REPACK_DIR/ota_files" \
   --input-payload-info "$TIMESTAMP_REPACK_DIR/payload.toml" \
